@@ -1085,7 +1085,8 @@ func TestWakeupKnownWindowIsExisting(t *testing.T) {
 				return q
 			}
 			e.quotas[entry.ID] = quota(tc.beforeUsed, tc.beforeReset)
-			res := e.wakeupEntry(entry, cfg, "schedule", "slot", func() time.Time { return at }, wakeupSentRecord{}, nil,
+			// Manual runs still send into active windows and verify what happened.
+			res := e.wakeupEntry(entry, cfg, "manual", "", func() time.Time { return at }, wakeupSentRecord{}, nil,
 				func(_ AuthEntry, model, _ string, _ func(string, any) (any, error)) (string, string) {
 					return model, ""
 				})
@@ -1806,6 +1807,163 @@ func TestWakeupScheduleOnlyDefersNearValidFiveHourReset(t *testing.T) {
 			retry := e.deferScheduledWakeup("acc", tc.trigger, "slot", &QuotaWindow{Used: tc.used, ResetAt: tc.reset}, &QuotaWindow{Used: tc.week}, at)
 			if _, queued := e.wakeupLastSent["acc"]; queued != tc.wantRetry || (retry != "") != tc.wantRetry {
 				t.Fatalf("queued=%v retry=%q, want queue=%v", queued, retry, tc.wantRetry)
+			}
+		})
+	}
+}
+
+func TestWakeupScheduleSkipsExistingWindow(t *testing.T) {
+	at := time.Date(2026, 11, 26, 11, 0, 0, 0, time.UTC)
+	reset := at.Add(3 * time.Hour).Format(time.RFC3339Nano)
+	e := newEngine()
+	e.dir = t.TempDir()
+	e.wakeupConfig = WakeupConfig{Enabled: true, Mode: "both", Cron: "0 6,11,16,21 * * *",
+		Providers: map[string]bool{"codex": true, "claude": true, "antigravity": true}}
+	files := []any{}
+	active := map[string]string{"cx": "codex", "cl": "claude", "ag": "antigravity"}
+	for id, provider := range active {
+		files = append(files, map[string]any{"id": id, "auth_index": id, "provider": provider})
+		five := &QuotaWindow{Used: 5, ResetAt: reset}
+		q := AccountQuota{AuthID: id, Provider: provider, FetchedAt: at.Add(-time.Minute).Format(time.RFC3339Nano)}
+		if provider == "antigravity" {
+			q.Groups = []QuotaGroup{{Key: wakeupGeminiGroup, Five: five}}
+		} else {
+			q.Five = five
+		}
+		e.quotas[id] = q
+	}
+	files = append(files, map[string]any{"id": "idle", "auth_index": "idle", "provider": "codex"})
+	listCalls, sends, reads := 0, 0, 0
+	rpc := func(method string, _ any) (any, error) {
+		if method != "host.auth.list" {
+			t.Errorf("unexpected RPC: %s", method)
+			return nil, errors.New("unexpected RPC")
+		}
+		listCalls++
+		return map[string]any{"files": files}, nil
+	}
+	exec := func(entry AuthEntry, model, _ string, _ func(string, any) (any, error)) (string, string) {
+		if entry.ID != "idle" {
+			t.Errorf("unexpected inference for %s", entry.ID)
+			return "", wakeupErrRequestFailed
+		}
+		sends++
+		return model, ""
+	}
+	refresh := func(entry AuthEntry) bool {
+		if entry.ID != "idle" {
+			t.Errorf("unexpected post-send quota read for %s", entry.ID)
+			return false
+		}
+		reads++
+		return false
+	}
+	e.checkWakeupScheduleWith(at, rpc, exec, refresh)
+	waitWakeupIdle(t, e)
+	if listCalls != 1 || sends != 1 || reads != 1 || e.wakeupResults["idle"].Status != "sent" {
+		t.Fatalf("expected only the idle account to send and refresh: lists=%d sends=%d reads=%d results=%+v", listCalls, sends, reads, e.wakeupResults)
+	}
+
+	reloaded := newEngine()
+	reloaded.dir = e.dir
+	reloaded.loadWakeupPersistence()
+	for _, engine := range []*Engine{e, reloaded} {
+		for id, provider := range active {
+			res := engine.wakeupResults[id]
+			if res.Status != "skipped" || res.Reason != wakeupReasonWindow || !res.WindowExisting || res.WindowResetAt != reset || res.RetryAt != "" {
+				t.Fatalf("expected a recorded skip for %s without a retry: %+v", id, res)
+			}
+			if _, exists := engine.wakeupLastSent[wakeupRecordKey(id, provider)]; exists {
+				t.Fatalf("skip for %s must not create a send or retry record", id)
+			}
+			if provider == "antigravity" && (len(res.Groups) != 1 || res.Groups[0].Group != wakeupGeminiGroup ||
+				res.Groups[0].Status != res.Status || res.Groups[0].Reason != res.Reason || res.Groups[0].WindowResetAt != reset) {
+				t.Fatalf("Gemini group disagrees with its account: %+v", res)
+			}
+		}
+	}
+	reloaded.checkWakeupScheduleWith(at.Add(time.Minute), rpc, exec, refresh)
+	waitWakeupIdle(t, reloaded)
+	if listCalls != 1 {
+		t.Fatalf("reloaded scheduler reclaimed the same Cron slot, lists=%d", listCalls)
+	}
+}
+
+func TestWakeupScheduleExistingWindowBoundaries(t *testing.T) {
+	at := time.Date(2026, 11, 26, 11, 0, 0, 0, time.UTC)
+	stamp := func(offset time.Duration) string { return at.Add(offset).Format(time.RFC3339Nano) }
+	for _, tc := range []struct {
+		name, provider, trigger string
+		change                  func(*AccountQuota)
+		wantSkip                bool
+	}{
+		{name: "strictly-beyond-five-minutes", change: func(q *AccountQuota) { q.Five.ResetAt = stamp(5*time.Minute + time.Nanosecond) }, wantSkip: true},
+		{name: "exactly-five-minutes", change: func(q *AccountQuota) { q.Five.ResetAt = stamp(5 * time.Minute) }},
+		{name: "near-reset", change: func(q *AccountQuota) { q.Five.ResetAt = stamp(time.Minute) }},
+		{name: "past-reset", change: func(q *AccountQuota) { q.Five.ResetAt = stamp(-time.Second) }},
+		{name: "far-from-exhausted-reset", change: func(q *AccountQuota) { q.Five.Used = 100 }, wantSkip: true},
+		{name: "codex-zero-usage-future-reset", change: func(q *AccountQuota) { q.Five.Used = 0 }},
+		{name: "gemini-zero-usage-future-reset", provider: "antigravity", change: func(q *AccountQuota) { q.Groups[0].Five.Used = 0 }},
+		{name: "missing-window", change: func(q *AccountQuota) { q.Five = nil }},
+		{name: "missing-reset-time", change: func(q *AccountQuota) { q.Five.ResetAt = "" }},
+		{name: "invalid-reset-time", change: func(q *AccountQuota) { q.Five.ResetAt = "invalid" }},
+		{name: "missing-fetch-time", change: func(q *AccountQuota) { q.FetchedAt = "" }},
+		{name: "invalid-fetch-time", change: func(q *AccountQuota) { q.FetchedAt = "invalid" }},
+		{name: "future-fetch-time", change: func(q *AccountQuota) { q.FetchedAt = stamp(time.Second) }},
+		{name: "stale-codex-snapshot", change: func(q *AccountQuota) { q.FetchedAt = stamp(-45 * time.Minute) }},
+		{name: "fresh-claude-snapshot", provider: "claude", change: func(q *AccountQuota) { q.FetchedAt = stamp(-45 * time.Minute) }, wantSkip: true},
+		{name: "quota-error", change: func(q *AccountQuota) { q.Error = "Quota endpoint rate limited" }},
+		{name: "disabled-snapshot", change: func(q *AccountQuota) { q.Disabled = true }},
+		{name: "wrong-auth-id", change: func(q *AccountQuota) { q.AuthID = "other" }},
+		{name: "wrong-provider", change: func(q *AccountQuota) { q.Provider = "claude" }},
+		{name: "wrong-model-group", provider: "antigravity", change: func(q *AccountQuota) {
+			q.Groups[0].Key = "claude"
+			q.Five = q.Groups[0].Five // The account-level field is not enough to confirm Gemini.
+		}},
+		{name: "manual", trigger: "manual"},
+		{name: "immediate-account", trigger: "account"},
+		{name: "test", trigger: "test", provider: "antigravity"},
+		{name: "reset-or-follow-up", trigger: "reset"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			provider, trigger := tc.provider, tc.trigger
+			if provider == "" {
+				provider = "codex"
+			}
+			slotKey := ""
+			if trigger == "" {
+				trigger, slotKey = "schedule", "slot"
+			}
+			e := newEngine()
+			cfg := defaultWakeupConfig()
+			cfg.Models[wakeupGeminiKey] = "gemini-3.5-flash-lite"
+			entry := AuthEntry{ID: "acct", Provider: provider}
+			five := &QuotaWindow{Used: 5, ResetAt: stamp(time.Hour)}
+			q := AccountQuota{AuthID: entry.ID, Provider: provider, FetchedAt: stamp(-time.Minute)}
+			if provider == "antigravity" {
+				q.Groups = []QuotaGroup{{Key: wakeupGeminiGroup, Five: five}}
+			} else {
+				q.Five = five
+			}
+			if tc.change != nil {
+				tc.change(&q)
+			}
+			e.quotas[entry.ID] = q
+			key := wakeupRecordKey(entry.ID, provider)
+			previous := wakeupSentRecord{At: at.Add(-time.Minute), ResetAt: at.Add(time.Hour)}
+			e.wakeupLastSent[key] = previous // A prior send alone does not confirm the window.
+			sends := 0
+			res := e.wakeupEntry(entry, cfg, trigger, slotKey, func() time.Time { return at }, wakeupSentRecord{}, nil,
+				func(_ AuthEntry, model, _ string, _ func(string, any) (any, error)) (string, string) {
+					sends++
+					return model, ""
+				})
+			if tc.wantSkip {
+				if sends != 0 || res.Status != "skipped" || res.Reason != wakeupReasonWindow || !res.WindowExisting || res.WindowResetAt != five.ResetAt || res.RetryAt != "" || e.wakeupLastSent[key] != previous {
+					t.Fatalf("expected skip without modifying the send record: sends=%d result=%+v record=%+v", sends, res, e.wakeupLastSent[key])
+				}
+			} else if sends != 1 || res.Status != "sent" || res.WindowExisting || res.WindowResetAt != "" {
+				t.Fatalf("expected original send path: sends=%d result=%+v", sends, res)
 			}
 		})
 	}

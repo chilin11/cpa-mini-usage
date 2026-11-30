@@ -28,7 +28,7 @@ const (
 	wakeupClaudeSlack      = 2 * time.Minute
 	wakeupMaxQuickRetries  = 3
 	wakeupQuickRetryWindow = 30 * time.Minute
-	// A post-wakeup reset this far out means the request joined a running window.
+	// A reset more than this far out is not considered close to expiring.
 	wakeupExistingWindowMin = 5 * time.Minute
 	// In "both" mode (Cron + auto-reset), do not start a reset-triggered 5h window
 	// when the next Cron slot is within this lead time, or it would overlap the slot.
@@ -94,7 +94,7 @@ type WakeupGroupResult struct {
 	Reason        string `json:"reason,omitempty"`
 	Model         string `json:"model,omitempty"`
 	At            string `json:"at"`
-	WindowResetAt string `json:"window_reset_at,omitempty"` // Confirmed by a fresh quota read, not inferred from HTTP success.
+	WindowResetAt string `json:"window_reset_at,omitempty"` // Observed in recent quota data, not inferred from HTTP success.
 }
 
 type WakeupAccountResult struct {
@@ -106,7 +106,7 @@ type WakeupAccountResult struct {
 	Model    string `json:"model,omitempty"`
 	At       string `json:"at"`
 	RetryAt  string `json:"retry_at,omitempty"` // A quick follow-up is queued after a miss or a near reset.
-	// WindowResetAt is the reset of the window observed by the fresh post-wakeup read.
+	// WindowResetAt is the reset observed by post-wakeup verification or confirmed before a Cron skip.
 	WindowResetAt  string              `json:"window_reset_at,omitempty"`
 	WindowExisting bool                `json:"window_existing,omitempty"`
 	Groups         []WakeupGroupResult `json:"groups,omitempty"`
@@ -404,7 +404,7 @@ func (e *Engine) loadWakeupPersistence() {
 		} else {
 			res.RetryAt = ""
 		}
-		if resetAt, ok := parseWindowResetTime(res.WindowResetAt); ok && res.Status == "sent" {
+		if resetAt, ok := parseWindowResetTime(res.WindowResetAt); ok && keepsWakeupWindowReset(res.Status, res.Reason) {
 			res.WindowResetAt = resetAt.Format(time.RFC3339Nano)
 		} else {
 			res.WindowResetAt = ""
@@ -420,7 +420,7 @@ func (e *Engine) loadWakeupPersistence() {
 					continue
 				}
 				g.Reason = sanitizeWakeupReason(g.Reason)
-				if resetAt, ok := parseWindowResetTime(g.WindowResetAt); ok && g.Status == "sent" {
+				if resetAt, ok := parseWindowResetTime(g.WindowResetAt); ok && keepsWakeupWindowReset(g.Status, g.Reason) {
 					g.WindowResetAt = resetAt.Format(time.RFC3339Nano)
 				} else {
 					g.WindowResetAt = ""
@@ -570,6 +570,10 @@ func (res *WakeupAccountResult) syncGeminiWindowReset() {
 			Group: wakeupGeminiGroup, Status: res.Status, Model: res.Model, At: res.At, WindowResetAt: res.WindowResetAt,
 		})
 	}
+}
+
+func keepsWakeupWindowReset(status, reason string) bool {
+	return status == "sent" || (status == "skipped" && reason == wakeupReasonWindow)
 }
 
 func sanitizeWakeupReason(reason string) string {
@@ -1284,12 +1288,13 @@ func (e *Engine) checkWakeupScheduleWith(
 	e.mu.Unlock()
 }
 
-func (e *Engine) accountNeedsResetWakeupLocked(q AccountQuota, now time.Time) bool {
-	if q.Error != "" {
-		return false
-	}
+func freshWakeupQuotaFetchedAt(q AccountQuota, now time.Time) (time.Time, bool) {
 	fetchedAt, ok := parseWindowResetTime(q.FetchedAt)
-	if !ok || now.Sub(fetchedAt) > 2*providerQuotaInterval(q.Provider) {
+	return fetchedAt, ok && q.Error == "" && now.Sub(fetchedAt) <= 2*providerQuotaInterval(q.Provider)
+}
+
+func (e *Engine) accountNeedsResetWakeupLocked(q AccountQuota, now time.Time) bool {
+	if _, ok := freshWakeupQuotaFetchedAt(q, now); !ok {
 		return false
 	}
 	if q.Provider == "antigravity" {
@@ -1777,6 +1782,35 @@ func isQuotaWindowExhausted(win *QuotaWindow, now time.Time) bool {
 	return true
 }
 
+// skipExistingScheduledWakeup uses quota evidence only. The send record's
+// cooldown or retry is not confirmation that this window is still running.
+func skipExistingScheduledWakeup(entry AuthEntry, trigger string, q AccountQuota, five *QuotaWindow, now time.Time) (WakeupAccountResult, bool) {
+	if trigger != "schedule" || q.AuthID != entry.ID || q.Provider != entry.Provider || q.Disabled {
+		return WakeupAccountResult{}, false
+	}
+	if fetchedAt, ok := freshWakeupQuotaFetchedAt(q, now); !ok || fetchedAt.After(now) {
+		return WakeupAccountResult{}, false
+	}
+	if five == nil || five.Used > 100 || !isFiveHourWindowActive(five, wakeupSentRecord{}, now) {
+		return WakeupAccountResult{}, false
+	}
+	resetAt, ok := parseWindowResetTime(five.ResetAt)
+	if !ok || !resetAt.After(now.Add(wakeupExistingWindowMin)) {
+		return WakeupAccountResult{}, false
+	}
+	res := WakeupAccountResult{
+		AuthID: entry.ID, Provider: entry.Provider, Name: entry.Name,
+		Status: "skipped", Reason: wakeupReasonWindow, At: now.UTC().Format(time.RFC3339Nano),
+		WindowResetAt: resetAt.Format(time.RFC3339Nano), WindowExisting: true,
+	}
+	if entry.Provider == "antigravity" {
+		res.Groups = []WakeupGroupResult{{
+			Group: wakeupGeminiGroup, Status: res.Status, Reason: res.Reason, At: res.At, WindowResetAt: res.WindowResetAt,
+		}}
+	}
+	return res, true
+}
+
 // deferScheduledWakeup records a single wakeup just past a five-hour reset
 // when still inside its safety margin, without calling either endpoint.
 func (e *Engine) deferScheduledWakeup(key, trigger, slotKey string, five, week *QuotaWindow, sentAt time.Time) string {
@@ -1815,6 +1849,9 @@ func (e *Engine) wakeupEntry(
 	candidates := e.wakeupCandidateModelsLocked(entry, cfg)
 	e.mu.RUnlock()
 
+	if res, skipped := skipExistingScheduledWakeup(entry, trigger, quota, quota.Five, now); skipped {
+		return res
+	}
 	retryAt := e.deferScheduledWakeup(key, trigger, slotKey, quota.Five, quota.Week, now)
 	if retryAt != "" || isQuotaWindowExhausted(quota.Five, now) || isQuotaWindowExhausted(quota.Week, now) {
 		return WakeupAccountResult{
@@ -1827,8 +1864,7 @@ func (e *Engine) wakeupEntry(
 			RetryAt:  retryAt,
 		}
 	}
-	// Always send: the active-window check runs on cached quota and misjudged windows that
-	// were about to reset. A post-send fresh read verifies the window and queues a retry.
+	// If the window is uncertain or near reset, send and let the fresh quota read verify it.
 	usedModel, failure, attempt := e.tryWakeupModels(entry, candidates, cfg.Message, runNow, rpc, exec)
 	if failure != "" {
 		status := "failed"
@@ -1873,10 +1909,14 @@ func (e *Engine) wakeupAntigravityEntry(
 	ts := now.Format(time.RFC3339Nano)
 	key := wakeupSentKey(entry.ID, wakeupGeminiGroup)
 	e.mu.RLock()
-	five, week := wakeupQuotaWindows(e.quotas[entry.ID])
+	quota := e.quotas[entry.ID]
+	five, week := wakeupQuotaWindows(quota)
 	candidates := e.wakeupCandidateModelsLocked(entry, cfg)
 	e.mu.RUnlock()
 
+	if res, skipped := skipExistingScheduledWakeup(entry, trigger, quota, five, now); skipped {
+		return res
+	}
 	g := WakeupGroupResult{Group: wakeupGeminiGroup, At: ts}
 	retryAt := e.deferScheduledWakeup(key, trigger, slotKey, five, week, now)
 	switch {
