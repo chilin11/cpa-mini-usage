@@ -81,7 +81,11 @@ type ResetCreditList struct {
 }
 
 func (e *Engine) consumeReset(authID, redeemKey, creditID, confirmToken string) (int, ResetConsumeResult, string) {
-	return e.consumeResetWith(authID, redeemKey, creditID, confirmToken, hostRPC, providerPOST)
+	status, result, failure := e.consumeResetWith(authID, redeemKey, creditID, confirmToken, hostRPC, providerPOST)
+	if status == 200 && (result.Code == "reset" || result.Code == "already_redeemed") {
+		e.queueResetQuotaRefresh(authID, hostRPC, e.refreshAccountQuota)
+	}
+	return status, result, failure
 }
 
 func (e *Engine) listResetCredits(authID string) (int, ResetCreditList, string) {
@@ -555,6 +559,8 @@ func (e *Engine) consumeResetWith(authID, redeemKey, creditID, confirmToken stri
 		if result.Code == "reset" || result.Code == "already_redeemed" {
 			delete(e.quotaBackoff, authID)
 			delete(e.wakeupLastFail, authID)
+			both := result.Code == "reset" && result.WindowsReset >= 2
+			e.markResetForecastsLocked(authID, "codex", time.Now().UTC(), both, both)
 		}
 		e.mu.Unlock()
 	}
@@ -652,6 +658,14 @@ func (e *Engine) consumeClaudeReset(authID, authIndex, key, creditID, confirmTok
 	if code == "reset" || code == "already_redeemed" {
 		delete(e.quotaBackoff, authID)
 		delete(e.wakeupLastFail, authID)
+		var five, week bool
+		if code == "reset" {
+			for _, window := range result.Cleared {
+				five = five || window == "five_hour"
+				week = week || window == "seven_day"
+			}
+		}
+		e.markResetForecastsLocked(authID, "claude", time.Now().UTC(), five, week)
 	}
 	e.mu.Unlock()
 

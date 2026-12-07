@@ -171,7 +171,7 @@ func (e *Engine) shouldSkipBackgroundQuotaRefreshLocked(entry AuthEntry, now tim
 	}
 	if interval := providerQuotaInterval(entry.Provider); interval > quotaInterval {
 		if prior, ok := e.quotas[entry.ID]; ok && prior.Error == "" {
-			if fetchedAt, valid := parseWindowResetTime(prior.FetchedAt); valid && now.Sub(fetchedAt) < interval {
+			if fetchedAt, valid := parseWindowResetTime(prior.FetchedAt); valid && !prior.awaitingResetQuota(fetchedAt) && now.Sub(fetchedAt) < interval {
 				return true
 			}
 		}
@@ -234,6 +234,13 @@ func (e *Engine) beginAccountRefresh(authID string, rpc func(string, any) (any, 
 		return 400, "", "invalid_auth_id"
 	}
 	if !e.refreshMu.TryRLock() {
+		e.mu.RLock()
+		_, queued := e.resetQuotaRefresh[authID]
+		previous := e.accountRefresh[authID].FinishedAt
+		e.mu.RUnlock()
+		if queued {
+			return 202, previous, "" // Let the dashboard join the post-reset read.
+		}
 		return 409, "", "refresh_busy"
 	}
 	e.mu.Lock()
@@ -243,49 +250,115 @@ func (e *Engine) beginAccountRefresh(authID string, rpc func(string, any) (any, 
 		return 404, "", "account_not_found"
 	}
 	state := e.accountRefresh[authID]
+	if _, queued := e.resetQuotaRefresh[authID]; queued {
+		e.mu.Unlock()
+		e.refreshMu.RUnlock()
+		return 202, state.FinishedAt, ""
+	}
 	if state.Refreshing {
 		e.mu.Unlock()
 		e.refreshMu.RUnlock()
 		return 409, "", "refresh_busy"
 	}
 	previous := state.FinishedAt
-	e.accountRefresh[authID] = AccountRefreshState{Refreshing: true, FinishedAt: previous}
+	done := make(chan struct{})
+	e.accountRefresh[authID] = AccountRefreshState{Refreshing: true, FinishedAt: previous, done: done}
 	e.mu.Unlock()
 	go func() {
-		message := ""
-		succeeded := false
-		defer func() {
-			e.mu.Lock()
-			if succeeded && e.quotaError == allQuotaReadsFailed {
-				e.quotaError = ""
-			}
-			e.accountRefresh[authID] = AccountRefreshState{FinishedAt: time.Now().UTC().Format(time.RFC3339Nano), Error: message}
-			e.refreshMu.RUnlock()
-			e.mu.Unlock()
-		}()
-		raw, err := rpc("host.auth.list", map[string]any{})
-		if err != nil {
-			message = "CPA credential callback is unavailable"
-			return
-		}
-		for _, entry := range parseAuthList(raw) {
-			if entry.ID != authID || !quotaProvider(entry.Provider) {
-				continue
-			}
-			succeeded = read(entry)
-			if !succeeded {
-				e.mu.RLock()
-				message = e.quotas[authID].Error
-				e.mu.RUnlock()
-				if message == "" {
-					message = "Quota endpoint unavailable"
-				}
-			}
-			return
-		}
-		message = "account_not_found"
+		message := e.readAccountQuota(authID, rpc, read)
+		e.mu.Lock()
+		e.finishAccountRefreshLocked(authID, message)
+		close(done)
+		e.refreshMu.RUnlock()
+		e.mu.Unlock()
 	}()
 	return 202, previous, ""
+}
+
+func (e *Engine) readAccountQuota(authID string, rpc func(string, any) (any, error), read func(AuthEntry) bool) string {
+	raw, err := rpc("host.auth.list", map[string]any{})
+	if err != nil {
+		return "CPA credential callback is unavailable"
+	}
+	for _, entry := range parseAuthList(raw) {
+		if entry.ID != authID || !quotaProvider(entry.Provider) {
+			continue
+		}
+		if read(entry) {
+			return ""
+		}
+		e.mu.RLock()
+		message := e.quotas[authID].Error
+		e.mu.RUnlock()
+		if message == "" {
+			return "Quota endpoint unavailable"
+		}
+		return message
+	}
+	return "account_not_found"
+}
+
+func (e *Engine) finishAccountRefreshLocked(authID, message string) {
+	if message == "" && e.quotaError == allQuotaReadsFailed {
+		e.quotaError = ""
+	}
+	e.accountRefresh[authID] = AccountRefreshState{FinishedAt: time.Now().UTC().Format(time.RFC3339Nano), Error: message}
+}
+
+// A redemption doesn't wait on provider reads. Queue one targeted refresh even
+// if the browser is closed or a read begun before the reset is still in progress.
+func (e *Engine) queueResetQuotaRefresh(authID string, rpc func(string, any) (any, error), read func(AuthEntry) bool) {
+	e.mu.Lock()
+	_, known := e.quotas[authID]
+	_, queued := e.resetQuotaRefresh[authID]
+	if known {
+		e.resetQuotaRefresh[authID] = time.Now()
+	}
+	e.mu.Unlock()
+	if !known || queued {
+		return
+	}
+	go func() {
+		for {
+			// Allow unrelated accounts to refresh, but wait out a full scan or
+			// an earlier manual read for this account.
+			e.refreshMu.RLock()
+			e.mu.RLock()
+			requestedAt, exists := e.resetQuotaRefresh[authID]
+			quota := e.quotas[authID]
+			pendingRead := e.accountRefresh[authID].done
+			e.mu.RUnlock()
+			if !exists {
+				e.refreshMu.RUnlock()
+				return
+			}
+			if pendingRead != nil {
+				e.refreshMu.RUnlock()
+				<-pendingRead
+				continue
+			}
+			message := ""
+			select {
+			case <-e.done:
+			default:
+				fetchedAt, _ := time.Parse(time.RFC3339Nano, quota.FetchedAt)
+				if quota.Error != "" || fetchedAt.Before(requestedAt) {
+					message = e.readAccountQuota(authID, rpc, read)
+				}
+			}
+			e.mu.Lock()
+			finished := e.resetQuotaRefresh[authID] == requestedAt
+			if finished {
+				delete(e.resetQuotaRefresh, authID)
+				e.finishAccountRefreshLocked(authID, message)
+			}
+			e.refreshMu.RUnlock()
+			e.mu.Unlock()
+			if finished {
+				return
+			}
+		}
+	}()
 }
 
 func (e *Engine) refreshQuota(force bool) {
@@ -514,14 +587,20 @@ func (e *Engine) refreshAccountQuotaWith(entry AuthEntry, rpc func(string, any) 
 		resetRemaining = codexResetRemaining(body, headers, get)
 	}
 	e.mu.Lock()
+	prior, hadPrior := e.quotas[entry.ID]
+	if prior.Provider == entry.Provider && prior.awaitingResetQuota(now) {
+		e.mu.Unlock()
+		return false // This provider read began before the confirmed redemption.
+	}
 	delete(e.quotaBackoff, entry.ID)
 	e.quotaUpdated = observedAt
 	e.names[entry.ID], e.names[entry.Index] = entry.Name, entry.Name
-	prior, hadPrior := e.quotas[entry.ID]
 	reconcileCooldown := shouldAutoClearResetCooldown(entry, hadPrior, prior, five, week, resetRemaining, observedAt)
 	e.rememberQuotaForecastsLocked(prior, observedAt)
-	e.quotas[entry.ID] = AccountQuota{Provider: entry.Provider, AuthID: entry.ID, Name: entry.Name, Five: five, Week: week, FetchedAt: observedAt.Format(time.RFC3339Nano), ManualResetRemaining: resetRemaining, ManualResetDiagnostic: resetDiagnostic, Disabled: entry.Disabled, DisableReason: sanitizeDisableReason(entry.Disabled, entry.DisableReason)}
-	e.rememberQuotaForecastsLocked(e.quotas[entry.ID], observedAt)
+	fresh := AccountQuota{Provider: entry.Provider, AuthID: entry.ID, Name: entry.Name, Five: five, Week: week, FetchedAt: observedAt.Format(time.RFC3339Nano), ManualResetRemaining: resetRemaining, ManualResetDiagnostic: resetDiagnostic, Disabled: entry.Disabled, DisableReason: sanitizeDisableReason(entry.Disabled, entry.DisableReason)}
+	e.carryResetForecastsLocked(prior, &fresh, observedAt)
+	e.quotas[entry.ID] = fresh
+	e.rememberQuotaForecastsLocked(fresh, observedAt)
 	e.updateWakeupObservedResetLocked(e.quotas[entry.ID])
 	if state, ok := e.accountRefresh[entry.ID]; ok {
 		state.Error = ""
@@ -831,6 +910,7 @@ func (e *Engine) pruneQuotasLocked(live map[string]bool) bool {
 			delete(e.routingCooldown, id)
 			e.removeResetBindingsLocked(id)
 			delete(e.accountRefresh, id)
+			delete(e.resetQuotaRefresh, id)
 			delete(e.wakeupResults, id)
 			delete(e.wakeupLastFail, id)
 			removed = true

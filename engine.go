@@ -92,6 +92,10 @@ type AccountQuota struct {
 	Disabled              bool         `json:"disabled,omitempty"`
 	DisableReason         string       `json:"disable_reason,omitempty"`
 	Groups                []QuotaGroup `json:"groups,omitempty"` // Antigravity shared-quota groups.
+	// Forecast-only state persisted alongside the official windows, not exposed in QuotaView.
+	LastResetCheckAt  *time.Time `json:"last_reset_check_at,omitempty"`
+	FiveForecastSince *time.Time `json:"five_forecast_since,omitempty"`
+	WeekForecastSince *time.Time `json:"week_forecast_since,omitempty"`
 }
 
 type WindowEstimate struct {
@@ -189,9 +193,10 @@ type CredentialView struct {
 }
 
 type AccountRefreshState struct {
-	Refreshing bool   `json:"refreshing"`
-	FinishedAt string `json:"finished_at,omitempty"`
-	Error      string `json:"error,omitempty"`
+	Refreshing bool          `json:"refreshing"`
+	FinishedAt string        `json:"finished_at,omitempty"`
+	Error      string        `json:"error,omitempty"`
+	done       chan struct{} // Completion of a regular per-account read; not exposed in JSON.
 }
 
 type Snapshot struct {
@@ -233,6 +238,7 @@ type Engine struct {
 	authListApplied      uint64
 	quotaRefreshFinished time.Time
 	accountRefresh       map[string]AccountRefreshState
+	resetQuotaRefresh    map[string]time.Time // queued/running post-redemption reads
 	priceUpdated         time.Time
 	priceLastAttempt     time.Time
 	priceError           string
@@ -249,21 +255,23 @@ type Engine struct {
 	clearingCooldown     map[string]bool
 	routingCooldown      map[string]routingCooldownState // Live CPA runtime cooldown; never persisted.
 	resetBindings        map[string]resetBinding         // Indexed by random confirmation token; never persisted.
+
 	lastRefresh                time.Time
 	quotaBackoff               map[string]quotaBackoffState
 	claudeCombinedBlockedUntil time.Time
 	wakeupConfig               WakeupConfig
-	wakeupPersisted      bool
-	wakeupRunning        bool
-	wakeupRunningAuths   map[string]bool
-	wakeupLastRunAt      time.Time
-	wakeupLastRunTrigger string
+
+	wakeupPersisted       bool
+	wakeupRunning         bool
+	wakeupRunningAuths    map[string]bool
+	wakeupLastRunAt       time.Time
+	wakeupLastRunTrigger  string
 	wakeupLastRunFinished time.Time
-	wakeupLastError      string
-	wakeupResults        map[string]WakeupAccountResult
-	wakeupLastSent       map[string]wakeupSentRecord
-	wakeupLastFail       map[string]time.Time
-	wakeupFiredSlots     map[string]time.Time
+	wakeupLastError       string
+	wakeupResults         map[string]WakeupAccountResult
+	wakeupLastSent        map[string]wakeupSentRecord
+	wakeupLastFail        map[string]time.Time
+	wakeupFiredSlots      map[string]time.Time
 }
 
 func newEngine() *Engine {
@@ -279,6 +287,7 @@ func newEngine() *Engine {
 		quotaBackoff:       make(map[string]quotaBackoffState),
 		forecasts:          make(map[string]SavedForecast),
 		accountRefresh:     make(map[string]AccountRefreshState),
+		resetQuotaRefresh:  make(map[string]time.Time),
 		consuming:          make(map[string]bool),
 		clearingCooldown:   make(map[string]bool),
 		routingCooldown:    make(map[string]routingCooldownState),
@@ -721,10 +730,10 @@ func (e *Engine) windowSummary(authID string, now time.Time, win *QuotaWindow, d
 }
 
 func (e *Engine) windowSummaryObserved(authID string, now, observation time.Time, win *QuotaWindow, duration time.Duration) *WindowEstimate {
-	return e.windowSummaryScoped(authID, "", now, observation, win, duration)
+	return e.windowSummaryScoped(authID, "", now, observation, win, duration, nil, false)
 }
 
-func (e *Engine) windowSummaryScoped(authID, scope string, now, observation time.Time, win *QuotaWindow, duration time.Duration) *WindowEstimate {
+func (e *Engine) windowSummaryScoped(authID, scope string, now, observation time.Time, win *QuotaWindow, duration time.Duration, since *time.Time, awaitingRefresh bool) *WindowEstimate {
 	if win == nil {
 		return nil
 	}
@@ -746,8 +755,12 @@ func (e *Engine) windowSummaryScoped(authID, scope string, now, observation time
 	if duration <= 0 {
 		return out
 	}
-	start := reset.Add(-duration)
-	if start.After(now) || reset.Before(now.Add(-5*time.Minute)) {
+	nominalStart := reset.Add(-duration)
+	start := nominalStart
+	if since != nil && since.After(start) {
+		start = *since
+	}
+	if !start.Before(reset) || start.After(now) || reset.Before(now.Add(-5*time.Minute)) {
 		return out
 	}
 	current := e.usageBetween(e.canonicalAuth(authID), scope, start, reset, now)
@@ -757,6 +770,9 @@ func (e *Engine) windowSummaryScoped(authID, scope string, now, observation time
 	}
 	if !current.missingPrice && finite(current.cost) {
 		out.ObservedCost = floatPtr(current.cost)
+	}
+	if awaitingRefresh {
+		return out // Do not estimate against a pre-redemption provider snapshot.
 	}
 	// An unused five-hour window displays zero, not adjacent history or a cap.
 	if fiveHour && now.Before(reset) && win.Used == 0 && current.count == 0 {
@@ -791,7 +807,13 @@ func (e *Engine) windowSummaryScoped(authID, scope string, now, observation time
 			return out
 		}
 	}
-	previous := e.usageBetween(e.canonicalAuth(authID), scope, start.Add(-duration), start, now)
+	previousStart := nominalStart.Add(-duration)
+	// A reset truncates the active cycle. Neither the partial cycle nor a
+	// nominal previous interval overlapping the reset is a comparable sample.
+	if since != nil && since.After(previousStart) {
+		return out
+	}
+	previous := e.usageBetween(e.canonicalAuth(authID), scope, previousStart, nominalStart, now)
 	// Only recorded adjacent history is evidence. Reject the entire fallback
 	// if any known component is already below current actual usage.
 	if previous.count == 0 || previous.tokens < current.tokens || (!previous.missingPrice && !current.missingPrice && previous.cost+1e-9 < current.cost) {
@@ -818,6 +840,12 @@ func (e *Engine) snapshot() Snapshot {
 	}
 	result.AccountRefresh = make(map[string]AccountRefreshState, len(e.accountRefresh))
 	for id, state := range e.accountRefresh {
+		result.AccountRefresh[id] = state
+	}
+	for id := range e.resetQuotaRefresh {
+		state := result.AccountRefresh[id]
+		state.Refreshing = true
+		state.Error = ""
 		result.AccountRefresh[id] = state
 	}
 	if e.priceUpdated.IsZero() {
