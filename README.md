@@ -16,6 +16,8 @@ Download the latest Linux amd64 ZIP from [GitHub Releases](https://github.com/ch
 CGO_ENABLED=1 go build -buildmode=c-shared -o cpa-mini-usage.so .
 ```
 
+Only `abi_cgo.go` uses cgo, so `make test-nocgo` runs the Go tests without a C compiler and `make bench` measures snapshot cost.
+
 Copy the `.so` into the CPA plugins directory (`plugins/linux/amd64/` or `plugins/`) and merge:
 
 ```yaml
@@ -333,6 +335,13 @@ Clear CPA routing cooldown automatically when reset cards are redeemed so reset 
 ### v0.1.52
 
 - **Refresh quota forecasts after reset card redemption**: redeeming a reset card now queues a targeted account quota refresh, discards stale provider reads started before the redemption, invalidates stale same-cycle cached forecasts, and limits affected window estimates to post-reset usage so weekly quota totals are no longer inflated by pre-reset requests. Unreliable post-reset samples omit the projected total; unaffected windows and cooldown clearing keep their existing behavior.
+
+### v0.1.53
+
+- **Much faster dashboard snapshots**: quota-window estimates now use a per-account time index and price each request once per snapshot instead of rescanning the full history for every window (about 30x faster with 30 accounts / 200k requests). Results are unchanged.
+- **No double counting of redelivered usage**: records carrying a CPA request ID are counted once, including after a plugin restart. The ID is stored internally only and is not exposed by the API.
+- **Safe hot reload**: the plugin now supports CPA `plugin.quiesce`, pausing quota polling, Cron wakeups and compaction while CPA replaces it; a re-registration resumes them.
+- **Maintenance**: the cgo ABI is isolated in `abi_cgo.go` (Go tests run with `CGO_ENABLED=0`), and management routes use a single route table with unchanged responses.
 
 ## Optional CPA Plugin Store source
 

@@ -214,10 +214,12 @@ func (e *Engine) rememberQuotaForecastsLocked(q AccountQuota, now time.Time) {
 	if q.AuthID == "" {
 		return
 	}
-	e.resolveForecastLocked(q, "5h", now)
-	e.resolveForecastLocked(q, "7d", now)
-	for _, g := range q.Groups {
-		e.resolveGroupForecastLocked(q, g, "5h", now)
-		e.resolveGroupForecastLocked(q, g, "7d", now)
-	}
+	e.withUsageScanLocked(e.canonicalAuth(q.AuthID), func() {
+		e.resolveForecastLocked(q, "5h", now)
+		e.resolveForecastLocked(q, "7d", now)
+		for _, g := range q.Groups {
+			e.resolveGroupForecastLocked(q, g, "5h", now)
+			e.resolveGroupForecastLocked(q, g, "7d", now)
+		}
+	})
 }

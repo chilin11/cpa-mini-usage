@@ -219,6 +219,7 @@ func (e *Engine) history(q historyQuery) (HistoryPage, int, string) {
 
 func (e *Engine) recentEventLocked(ev Event, cost float64, ok bool) RecentEvent {
 	recent := RecentEvent{Event: ev, MissingPrice: !ok, UsageQuality: usageQuality(ev), ModelStatus: modelObservationStatus(ev)}
+	recent.RequestID = "" // Internal dedupe key; not part of the management API.
 	recent.AuthID = e.canonicalAuth(ev.AuthID)
 	recent.CredentialName = e.names[recent.AuthID]
 	recent.Output = billableOutput(ev) // Never rewrite raw persisted token counts.

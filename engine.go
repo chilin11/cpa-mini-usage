@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -44,6 +45,9 @@ type Event struct {
 	Failed                bool      `json:"failed"`
 	LatencyMS             *float64  `json:"latency_ms,omitempty"`
 	TTFTMS                *float64  `json:"ttft_ms,omitempty"`
+	// CPA execution UUID, persisted only to drop redelivered usage records.
+	// Never exposed by the management API (see recentEventLocked).
+	RequestID string `json:"request_id,omitempty"`
 }
 
 // RecentEvent adds snapshot-only valuation without changing stored usage records.
@@ -249,6 +253,10 @@ type Engine struct {
 	dir                  string
 	done                 chan struct{}
 	stopOnce             sync.Once
+	quiesced             atomic.Bool // Host hot replacement: background loops idle.
+	scan                 *usageScan  // Read index scoped to one locked operation; see usage_scan.go.
+	requestSeen          map[string]time.Time
+	requestSeenPruneAt   int
 	refreshMu            sync.RWMutex
 	priceRefreshMu       sync.Mutex
 	consuming            map[string]bool
@@ -295,6 +303,7 @@ func newEngine() *Engine {
 		names:              make(map[string]string),
 		aliases:            make(map[string]string),
 		prices:             make(map[string]ModelPrice),
+		requestSeen:        make(map[string]time.Time),
 		dir:                dir,
 		persistence:        PersistenceSettings{Enabled: true, Directory: dir},
 		done:               make(chan struct{}),
@@ -328,21 +337,34 @@ func (e *Engine) start() {
 			case <-e.done:
 				return
 			case <-startupWakeup.C:
-				e.checkWakeupSchedule()
+				if !e.quiesced.Load() {
+					e.checkWakeupSchedule()
+				}
 			case <-refreshTick.C:
-				e.kickRefresh(false)
-				go e.refreshPrices(false)
+				if !e.quiesced.Load() {
+					e.kickRefresh(false)
+					go e.refreshPrices(false)
+				}
 			case <-wakeupTick.C:
-				e.checkWakeupSchedule()
+				if !e.quiesced.Load() {
+					e.checkWakeupSchedule()
+				}
 			case <-tc.C:
-				e.mu.Lock()
-				e.compact()
-				e.mu.Unlock()
+				if !e.quiesced.Load() {
+					e.mu.Lock()
+					e.compact()
+					e.mu.Unlock()
+				}
 			}
 		}
 	}()
 }
 func (e *Engine) shutdown() { e.stopOnce.Do(func() { close(e.done) }) }
+
+// quiesce idles scheduled work during a CPA hot replacement; a later
+// plugin.register/reconfigure (including a host rollback) resumes it.
+func (e *Engine) quiesce() { e.quiesced.Store(true) }
+func (e *Engine) resume()  { e.quiesced.Store(false) }
 func (e *Engine) kickRefresh(force bool) {
 	e.mu.RLock()
 	recently := time.Since(e.lastRefresh) < quotaInterval
@@ -376,6 +398,9 @@ func (e *Engine) load() {
 				continue
 			}
 			if !x.At.Before(cutoff) {
+				if e.duplicateRequestLocked(x.RequestID, x.At) {
+					continue
+				}
 				e.eventSequence++
 				x.sequence = e.eventSequence
 				e.events = append(e.events, x)
@@ -518,6 +543,9 @@ func (e *Engine) capture(data []byte) {
 		return
 	}
 	evt := Event{At: when, AuthID: authID, Provider: provider, Model: str(m, "Model", "model", "Alias", "alias"), Input: input, Output: output, CacheRead: cached, CacheWrite: write, Reasoning: reasoning, Total: total, Failed: getAny(m, "Failed", "failed") == true}
+	if id := strings.TrimSpace(str(m, "RequestID", "request_id")); len(id) <= 128 {
+		evt.RequestID = id
+	}
 	// Keep the existing usage model for pricing; observation names are diagnostic only.
 	evt.RequestedModel = observedModelName(str(m, "Alias", "alias"))
 	evt.ResponseModel = observedModelName(str(m, "ResponseModel", "response_model"))
@@ -534,6 +562,11 @@ func (e *Engine) capture(data []byte) {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	// CPA may deliver one execution again (e.g. retry after another consumer
+	// failed, or replay around a plugin reload); count it once.
+	if e.duplicateRequestLocked(evt.RequestID, time.Now()) {
+		return
+	}
 	e.eventSequence++
 	evt.sequence = e.eventSequence
 	e.events = append(e.events, evt)
@@ -556,6 +589,34 @@ func (e *Engine) capture(data []byte) {
 	if err = f.Close(); err != nil {
 		e.storageError = "Usage could not be written to disk"
 	}
+}
+
+// requestDedupeWindow bounds memory; redeliveries arrive within minutes.
+const requestDedupeWindow = 6 * time.Hour
+
+// duplicateRequestLocked reports whether id was already recorded, otherwise
+// remembers it. Records without a CPA request ID are never deduplicated.
+func (e *Engine) duplicateRequestLocked(id string, at time.Time) bool {
+	if id == "" {
+		return false
+	}
+	if e.requestSeen == nil {
+		e.requestSeen = make(map[string]time.Time)
+	}
+	if _, ok := e.requestSeen[id]; ok {
+		return true
+	}
+	e.requestSeen[id] = at
+	if len(e.requestSeen) >= e.requestSeenPruneAt {
+		cutoff := time.Now().Add(-requestDedupeWindow)
+		for key, seen := range e.requestSeen {
+			if seen.Before(cutoff) {
+				delete(e.requestSeen, key)
+			}
+		}
+		e.requestSeenPruneAt = max(2*len(e.requestSeen), 1024)
+	}
+	return false
 }
 
 func getAny(m map[string]any, keys ...string) any {
@@ -699,6 +760,9 @@ type windowUsage struct {
 
 // scope "" counts every request; an Antigravity group key counts only its model family.
 func (e *Engine) usageBetween(authID, scope string, start, end, now time.Time) windowUsage {
+	if s := e.scan; s != nil && s.covers(authID) {
+		return s.usageBetween(e, authID, scope, start, end, now)
+	}
 	var usage windowUsage
 	for _, ev := range e.events {
 		if e.canonicalAuth(ev.AuthID) != authID || ev.At.Before(start) || !ev.At.Before(end) || ev.At.After(now) {
@@ -827,9 +891,14 @@ func (e *Engine) windowSummaryScoped(authID, scope string, now, observation time
 	return out
 }
 
-func (e *Engine) snapshot() Snapshot {
+func (e *Engine) snapshot() (result Snapshot) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.withUsageScanLocked("", func() { result = e.snapshotLocked() })
+	return result
+}
+
+func (e *Engine) snapshotLocked() Snapshot {
 	now := time.Now().UTC()
 	result := Snapshot{HistoryAvailable: true, Quotas: make([]QuotaView, 0, len(e.quotas)), Credentials: []CredentialView{}, Recent: []RecentEvent{}, PriceUpdatedAt: e.priceUpdated.Format(time.RFC3339), QuotaUpdatedAt: e.quotaUpdated.Format(time.RFC3339), PriceError: e.priceError, QuotaError: e.quotaError, StorageError: e.storageError, GeneratedAt: now.Format(time.RFC3339)}
 	result.QuotaRefreshing = e.quotaRefreshing
@@ -899,7 +968,7 @@ func (e *Engine) snapshot() Snapshot {
 			continue
 		}
 		result.TotalRequests++
-		cost, ok := e.eventCost(ev)
+		cost, ok := e.scan.cost(e, i)
 		if len(result.Recent) < 60 {
 			result.Recent = append(result.Recent, e.recentEventLocked(ev, cost, ok))
 		}
