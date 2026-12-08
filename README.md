@@ -330,6 +330,10 @@ Clear CPA routing cooldown automatically when reset cards are redeemed so reset 
 
 - **Skip confirmed active windows at fixed Cron slots**: a recent quota snapshot showing an active 5-hour window with more than five minutes remaining now skips the request and records the reset time, without a quota refresh or off-schedule retry. Uncertain or near-reset windows keep the existing behavior.
 
+### v0.1.52
+
+- **Refresh quota forecasts after reset card redemption**: redeeming a reset card now queues a targeted account quota refresh, discards stale provider reads started before the redemption, invalidates stale same-cycle cached forecasts, and limits affected window estimates to post-reset usage so weekly quota totals are no longer inflated by pre-reset requests. Unreliable post-reset samples omit the projected total; unaffected windows and cooldown clearing keep their existing behavior.
+
 ## Optional CPA Plugin Store source
 
 Once this project is in your own GitHub account and a `v0.1.0` GitHub Release has completed,
