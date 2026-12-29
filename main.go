@@ -9,7 +9,7 @@ import (
 )
 
 const pluginID = "cpa-mini-usage"
-const pluginVersion = "0.1.53"
+const pluginVersion = "0.1.54"
 
 var initOnce sync.Once
 var tracker = newEngine()
@@ -28,7 +28,7 @@ func dispatch(method string, body []byte) []byte {
 				"Name": "CPA Mini Usage", "Version": pluginVersion, "Author": "CPA Mini Usage Contributors",
 				"GitHubRepository": "https://github.com/chilin11/cpa-mini-usage",
 			},
-			"capabilities": map[string]bool{"usage_plugin": true, "management_api": true},
+			"capabilities": map[string]bool{"scheduler": true, "scheduler_across_priorities": true, "usage_plugin": true, "management_api": true},
 		})
 	case "plugin.quiesce":
 		// Hot replacement: stop background schedulers (quota polling, Cron
@@ -53,6 +53,8 @@ func dispatch(method string, body []byte) []byte {
 			return errorEnvelope("bad_request", "invalid request")
 		}
 		return okEnvelope(handleManagement(req))
+	case "scheduler.pick":
+		return tracker.reservePick(body)
 	case "usage.handle":
 		tracker.capture(body)
 		return okEnvelope(map[string]any{})
@@ -81,6 +83,7 @@ var managementRoutes = []managementRoute{
 	{"POST", "/refresh", handleRefresh},
 	{"POST", "/refresh-account", handleRefreshAccount},
 	{"POST", "/settings", handleSettings},
+	{"POST", "/reserve", handleReserve},
 	{"POST", "/consume-reset", handleConsumeReset},
 	{"POST", "/reset-credits", handleResetCredits},
 	{"POST", "/clear-cooldown", handleClearCooldown},

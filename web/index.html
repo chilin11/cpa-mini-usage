@@ -269,6 +269,10 @@ select:hover:not(:disabled){border-color:var(--edge)}
 .modal{position:fixed;inset:0;z-index:50;display:flex;align-items:center;justify-content:center;padding:16px;background:rgba(6,12,22,.55)}
 .modal-card{display:flex;flex-direction:column;gap:12px;width:min(440px,100%);max-height:calc(100vh - 32px);overflow:auto;padding:20px;border:1px solid var(--edge);border-radius:var(--radius);background:var(--panel);box-shadow:0 24px 64px rgba(0,0,0,.28)}
 .modal-card:focus{outline:none}
+.reserve-field{display:flex;align-items:center;gap:8px;font-size:14px}
+.reserve-field input{margin-left:auto;width:84px;padding:8px;border:1px solid var(--edge);border-radius:6px;color:var(--ink);background:var(--subtle);font:inherit}
+.account-reserve.held{color:var(--warm);background:var(--warm-soft);border-color:var(--warm)}
+#reserve-save{color:var(--accent);background:var(--accent-soft)}
 .modal-sub{font-size:12px;color:var(--muted);overflow-wrap:anywhere}
 .reset-options{display:flex;flex-direction:column;gap:8px}
 .reset-option{display:grid;grid-template-columns:16px minmax(0,1fr);column-gap:10px;align-items:start;width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--subtle);color:var(--ink);text-align:left}
@@ -383,7 +387,7 @@ tbody tr:focus-within>td{background:var(--hover)}
 <main id="dashboard">
 <header class="masthead">
   <div>
-    <div class="brandline"><span>CPA Mini Usage</span><span class="version">v0.1.53</span></div>
+    <div class="brandline"><span>CPA Mini Usage</span><span class="version">v0.1.54</span></div>
     <h1 data-i18n="用量与额度">用量与额度</h1>
   </div>
 </header>
@@ -573,6 +577,17 @@ tbody tr:focus-within>td{background:var(--hover)}
     <div class="modal-actions"><button class="button" type="button" id="reset-retry" data-i18n="重新读取">重新读取</button><button class="button" type="button" id="reset-cancel" data-i18n="取消">取消</button><button class="button modal-primary" type="button" id="reset-confirm" data-i18n="确认使用">确认使用</button></div>
   </div>
 </div>
+<div id="reserve-dialog" class="modal" hidden>
+  <div id="reserve-card" class="modal-card" role="dialog" aria-modal="true" aria-labelledby="reserve-title" aria-describedby="reserve-subtitle reserve-hint" tabindex="-1">
+    <h2 id="reserve-title" data-i18n="保留额度">保留额度</h2>
+    <p id="reserve-subtitle" class="modal-sub"></p>
+    <label class="reserve-field"><span data-i18n="7 天">7 天</span><input id="reserve-week" type="number" min="0" max="99" step="1" inputmode="numeric" required>%</label>
+    <label class="reserve-field"><span data-i18n="5 小时">5 小时</span><input id="reserve-five" type="number" min="0" max="99" step="1" inputmode="numeric" required>%</label>
+    <p class="modal-sub" id="reserve-hint" data-i18n="0 表示不限。任一窗口剩余量达到或低于保留值时，暂停 CPA 调度和唤醒，直到触线窗口重置。官网聊天不受影响。">0 表示不限。任一窗口剩余量达到或低于保留值时，暂停 CPA 调度和唤醒，直到触线窗口重置。官网聊天不受影响。</p>
+    <p class="modal-warning" data-i18n="按额度快照判断，可能低于保留值。Codex 约每 15 分钟、Claude 约每 30 分钟刷新。缺少所选窗口数据时暂停调度。">按额度快照判断，可能低于保留值。Codex 约每 15 分钟、Claude 约每 30 分钟刷新。缺少所选窗口数据时暂停调度。</p>
+    <div class="modal-actions"><button class="button" type="button" id="reserve-off" data-i18n="关闭保留">关闭保留</button><button class="button" type="button" id="reserve-cancel" data-i18n="取消">取消</button><button class="button" type="button" id="reserve-save" data-i18n="保存">保存</button></div>
+  </div>
+</div>
 <div id="disable-dialog" class="modal" hidden>
   <div id="disable-card" class="modal-card" role="dialog" aria-modal="true" aria-labelledby="disable-title" aria-describedby="disable-subtitle disable-warning" tabindex="-1">
     <h2 id="disable-title" data-i18n="停用账户？">停用账户？</h2>
@@ -608,6 +623,9 @@ const $ = id => document.getElementById(id);
 const endpoint = '/v0/management/plugins/cpa-mini-usage/';
 const languageStorage='cpa-mini-usage-language',cpaLanguageStorage='cli-proxy-language';
 const translations={
+  '保存':'Save','保留额度':'Quota reserve','关闭保留':'Turn off reserve','保留':'Reserve','保留中':'On hold','等待额度':'Waiting for quota','已保留额度，跳过唤醒。':'Quota reserved; wakeup skipped.',
+  '0 表示不限。任一窗口剩余量达到或低于保留值时，暂停 CPA 调度和唤醒，直到触线窗口重置。官网聊天不受影响。':'0 means no limit. When either balance reaches or falls below its reserve, CPA routing and wakeups pause until the affected windows reset. Direct chat is unaffected.',
+  '按额度快照判断，可能低于保留值。Codex 约每 15 分钟、Claude 约每 30 分钟刷新。缺少所选窗口数据时暂停调度。':'Balances can fall below the reserve between checks (Codex ~15 min, Claude ~30 min). Missing window data pauses routing.',
   '中文':'Chinese','英语':'English',
   '按供应商分组；排序仅在组内生效，然后统一分页。':'Grouped by provider; sort within each group before shared pagination.','显示 {shown} / {total} 个匹配账户':'Showing {shown} / {total} matching accounts',
   '账户浏览':'Browse accounts','搜索账户（名称、邮箱或 ID）':'Search accounts (name, email or ID)','账户状态':'Account status','全部账户':'All accounts','仅已启用':'Enabled only','仅已禁用':'Disabled only','排序':'Sort','默认顺序':'Default order','账户名称':'Account name','剩余额度从低到高':'Lowest remaining quota first','每页账户数':'Accounts per page','清除账户筛选':'Clear account filters','账户分页':'Account pagination','账户分页（底部）':'Account pagination (bottom)',
@@ -822,7 +840,7 @@ function setStatus(text){statusKey=text;updateHeaderStatus();}
 function errorKey(raw,fallback='同步失败，可手动重试。'){
   const text=String(raw||'');
   if(translations[text])return text;
-  const known={'invalid_auth_id':'无效的账户标识。','account_not_found':'未找到账户。','refresh_busy':'已有额度刷新正在进行，请稍后重试。','quota endpoint failed':'额度接口不可用。','quota response too large':'额度响应过大。','quota response invalid':'额度响应格式异常。','missing quota windows':'缺少额度窗口。','missing rate_limit':'缺少额度窗口。','quota windows missing':'缺少额度窗口。','endpoint not permitted':'额度端点不允许访问。','no supported models':'没有支持的模型。','host callbacks unavailable':'主机接口不可用。','invalid_redeem_request_id':'重置请求无效，请重试。','invalid_credit_id':'重置卡标识无效。','reset credits unavailable':'重置卡读取失败，请稍后重试。','reset credits invalid':'重置卡明细格式异常。','reset_unsupported':'此账户不支持重置卡。','reset_busy':'重置卡请求正在处理中。','reset endpoint unavailable':'重置接口不可用，请稍后重试。','reset response invalid':'重置接口响应格式异常。','reset_rate_limited':'重置请求过于频繁，请稍后重试。','invalid_confirmation_token':'重置确认凭据无效，请重新打开弹窗后再试。','account_disabled':'账户已禁用，无法使用重置卡。','wakeup_account_disabled':'该账户已被禁用，无法唤醒。','tos_violation':'上游返回服务条款限制（TOS_VIOLATION），CPA 已自动停用此账户，请检查 CPA 凭证详情或申诉。','reset_auth_failed':'该账户 OAuth 授权已失效或权限不足，请在 CPA 中重新登录或刷新后重试。','reset_account_changed':'该账户凭证已变更，请重新打开重置弹窗核对后再试。','reset_unconfirmed':'上次重置结果未能确认，请再次点击“使用重置卡”用同一请求安全重试。','reset organization unavailable':'无法读取账户所属组织信息，请稍后重试。','claude_reset_cli_version':'客户端版本过旧，暂不支持读取 Claude 重置卡。','claude_reset_surface':'当前请求身份未获 Claude 重置卡接口认可。','claude_reset_not_eligible':'当前账户不符合 Claude 重置卡使用条件。','Credential could not be read':'凭证无法读取。','OAuth access token unavailable':'OAuth 访问令牌不可用。','auth file not found':'未找到账户。','Quota endpoint unavailable':'额度接口不可用。','Quota endpoint rate limited':'额度查询触发上游限流（429），已自动退避，不影响模型正常使用。','Quota response was not recognized':'额度响应格式异常。','quota groups missing':'缺少额度窗口。','Antigravity project ID unavailable':'缺少 Antigravity 项目 ID。','OAuth access token expired; CPA refreshes it automatically':'OAuth 访问令牌已过期，CPA 会自动刷新，请稍后重试。','invalid_wakeup_config':'唤醒配置无效，请检查时间点与模型名称。','wakeup_busy':'已有唤醒任务正在进行，请稍后重试。','wakeup_unsupported':'此账户不支持定时唤醒。','host_unsupported':'当前 CPA 版本不支持模型执行回调，请升级 CPA 后重试。','host_list_unavailable':'主机接口不可用。','model_unavailable':'该账户下未找到可用唤醒模型，请在定时唤醒设置中指定模型。','rate_limited':'该账户额度已用完（429 / 冷却中）。','quota_exhausted':'该账户当前周期额度已用完。','auth_failed':'该账户 OAuth 授权已失效或权限不足，请在 CPA 中重新登录或刷新后重试。','request_failed':'唤醒请求失败，请稍后重试。','window_active':'5 小时窗口已激活，已跳过。','disabled':'该账户未启用，已跳过。','excluded':'该账户已排除定时唤醒。','provider_disabled':'该服务商未开启定时唤醒。'};
+  const known={'invalid_auth_id':'无效的账户标识。','account_not_found':'未找到账户。','refresh_busy':'已有额度刷新正在进行，请稍后重试。','quota endpoint failed':'额度接口不可用。','quota response too large':'额度响应过大。','quota response invalid':'额度响应格式异常。','missing quota windows':'缺少额度窗口。','missing rate_limit':'缺少额度窗口。','quota windows missing':'缺少额度窗口。','endpoint not permitted':'额度端点不允许访问。','no supported models':'没有支持的模型。','host callbacks unavailable':'主机接口不可用。','invalid_redeem_request_id':'重置请求无效，请重试。','invalid_credit_id':'重置卡标识无效。','reset credits unavailable':'重置卡读取失败，请稍后重试。','reset credits invalid':'重置卡明细格式异常。','reset_unsupported':'此账户不支持重置卡。','reset_busy':'重置卡请求正在处理中。','reset endpoint unavailable':'重置接口不可用，请稍后重试。','reset response invalid':'重置接口响应格式异常。','reset_rate_limited':'重置请求过于频繁，请稍后重试。','invalid_confirmation_token':'重置确认凭据无效，请重新打开弹窗后再试。','account_disabled':'账户已禁用，无法使用重置卡。','wakeup_account_disabled':'该账户已被禁用，无法唤醒。','tos_violation':'上游返回服务条款限制（TOS_VIOLATION），CPA 已自动停用此账户，请检查 CPA 凭证详情或申诉。','reset_auth_failed':'该账户 OAuth 授权已失效或权限不足，请在 CPA 中重新登录或刷新后重试。','reset_account_changed':'该账户凭证已变更，请重新打开重置弹窗核对后再试。','reset_unconfirmed':'上次重置结果未能确认，请再次点击“使用重置卡”用同一请求安全重试。','reset organization unavailable':'无法读取账户所属组织信息，请稍后重试。','claude_reset_cli_version':'客户端版本过旧，暂不支持读取 Claude 重置卡。','claude_reset_surface':'当前请求身份未获 Claude 重置卡接口认可。','claude_reset_not_eligible':'当前账户不符合 Claude 重置卡使用条件。','Credential could not be read':'凭证无法读取。','OAuth access token unavailable':'OAuth 访问令牌不可用。','auth file not found':'未找到账户。','Quota endpoint unavailable':'额度接口不可用。','Quota endpoint rate limited':'额度查询触发上游限流（429），已自动退避，不影响模型正常使用。','Quota response was not recognized':'额度响应格式异常。','quota groups missing':'缺少额度窗口。','Antigravity project ID unavailable':'缺少 Antigravity 项目 ID。','OAuth access token expired; CPA refreshes it automatically':'OAuth 访问令牌已过期，CPA 会自动刷新，请稍后重试。','invalid_wakeup_config':'唤醒配置无效，请检查时间点与模型名称。','wakeup_busy':'已有唤醒任务正在进行，请稍后重试。','wakeup_unsupported':'此账户不支持定时唤醒。','host_unsupported':'当前 CPA 版本不支持模型执行回调，请升级 CPA 后重试。','host_list_unavailable':'主机接口不可用。','model_unavailable':'该账户下未找到可用唤醒模型，请在定时唤醒设置中指定模型。','rate_limited':'该账户额度已用完（429 / 冷却中）。','quota_exhausted':'该账户当前周期额度已用完。','auth_failed':'该账户 OAuth 授权已失效或权限不足，请在 CPA 中重新登录或刷新后重试。','request_failed':'唤醒请求失败，请稍后重试。','window_active':'5 小时窗口已激活，已跳过。','disabled':'该账户未启用，已跳过。','quota_reserved':'已保留额度，跳过唤醒。','excluded':'该账户已排除定时唤醒。','provider_disabled':'该服务商未开启定时唤醒。'};
   if(text==='storage_write_failed')return '无法保存设置，请稍后重试。';
   if(known[text])return known[text];
   if(/host callback|invalid host response/.test(text))return '主机接口请求失败。';
@@ -948,12 +966,13 @@ function acceptSnapshot(snapshot){
   }
   data=snapshot;phase='ready';
   if(resetDialog&&!resetTargetCurrent(resetDialog.target))closeReset();
+  if(reserveDialog&&!accountTargetCurrent(reserveDialog.target))closeReserve();
   if(disableDialog&&!accountTargetCurrent(disableDialog.target))closeDisable();
   for(const [id,pending] of pendingRedeem)if(!accountTargetCurrent(pending.target))pendingRedeem.delete(id);
   const quotas=quotaContent(snapshot);
   if(quotas!==quotaStamp){renderQuotas();quotaStamp=quotas;}
   if(requests!==requestStamp){renderRequests();requestStamp=requests;}
-  updateCountdowns();updateSyncInfo();syncAccountControls();updatePersistence();if(!wakeupForm.dirty)wakeupForm.draft=defaultWakeupDraft(snapshot?.wakeup?.config,snapshot?.wakeup?.persisted);renderWakeupPage(!wakeupForm.dirty);if(tab==='wakeup')loadWakeupModelHints();restoreFocus(resetDialog||disableDialog?focused:focused?.startsWith('reset-')||focused?.startsWith('disable-')?'':focused);
+  updateCountdowns();updateSyncInfo();syncAccountControls();updatePersistence();if(!wakeupForm.dirty)wakeupForm.draft=defaultWakeupDraft(snapshot?.wakeup?.config,snapshot?.wakeup?.persisted);renderWakeupPage(!wakeupForm.dirty);if(tab==='wakeup')loadWakeupModelHints();restoreFocus(resetDialog||disableDialog||reserveDialog?focused:focused?.startsWith('reset-')||focused?.startsWith('disable-')?'':focused);
 }
 function updateSyncInfo(){
   if(tab==='requests'){
@@ -1116,7 +1135,7 @@ function syncControls(){
 function clearSnapshot(needsLogin,msg){
   ++historySerial;historyAbort?.abort();historyAbort=null;historyPage=null;historyBusy=false;historyError='';historyIndex=0;historyCursors=[''];historyQuery=null;
   accountPage=0;accountSearch='';accountState='';$('account-search').value='';$('account-state').value='';
-  data=null;expanded='';recentPage=0;accountJobs.clear();actionJobs.clear();accountNotes.clear();pendingRedeem.clear();wakeupJob=null;wakeupAccountJobs.clear();wakeupExcludeJobs.clear();Object.assign(wakeupForm,{draft:null,dirty:false,saving:false,error:null,notice:null,hintsLoadedKey:''});closeReset();closeDisable();settingsJob=null;settingsError=null;requestJob=null;requestStatusKey='';headerLoading=false;cardCache.clear();accountErrors.clear();phase=needsLogin?'waiting':'error';
+  data=null;expanded='';recentPage=0;accountJobs.clear();actionJobs.clear();accountNotes.clear();pendingRedeem.clear();wakeupJob=null;wakeupAccountJobs.clear();wakeupExcludeJobs.clear();Object.assign(wakeupForm,{draft:null,dirty:false,saving:false,error:null,notice:null,hintsLoadedKey:''});closeReset();closeDisable();closeReserve();settingsJob=null;settingsError=null;requestJob=null;requestStatusKey='';headerLoading=false;cardCache.clear();accountErrors.clear();phase=needsLogin?'waiting':'error';
   $('dashboard').classList.toggle('needs-login',needsLogin);
   setStatus(needsLogin?'等待 CPA 登录':'连接失败');$('gate').classList.toggle('hide',!needsLogin);
   quotaAlertError='';alertGroups.snapshot.clear();setAlert(msg);render();
@@ -1124,7 +1143,7 @@ function clearSnapshot(needsLogin,msg){
 function validSnapshot(snapshot){if(!snapshot||typeof snapshot!=='object'||Array.isArray(snapshot))throw failure('CPA 快照格式异常。');return snapshot;}
 const pause=()=>new Promise(resolve=>setTimeout(resolve,2000));
 async function load(force=false){
-  if((accountJobs.size||actionJobs.size||resetDialog||disableDialog||wakeupJob||wakeupAccountJobs.size||settingsJob||requestJob)&&key===guessKey())return;
+  if((accountJobs.size||actionJobs.size||resetDialog||disableDialog||reserveDialog||wakeupJob||wakeupAccountJobs.size||settingsJob||requestJob)&&key===guessKey())return;
   const serial=++loadSerial,saved=guessKey();
   if(key!==saved){clearSnapshot(!saved,'');}
   const quiet=!force&&Boolean(data)&&key===saved;
@@ -1234,8 +1253,48 @@ function resetTargetCurrent(target){
 const accountBusy=id=>actionJobs.has(id)||accountJobs.has(id)||wakeupAccountJobs.has(id)||Boolean(data?.account_refresh?.[id]?.refreshing)||Boolean(data?.quota_refreshing)||loading;
 function modalBackground(){
   // The real background is inert while either modal is open, including to pointer/AT navigation.
-  $('dashboard').inert=Boolean(resetDialog||disableDialog);
+  $('dashboard').inert=Boolean(resetDialog||disableDialog||reserveDialog);
 }
+let reserveDialog=null;
+function reserveButton(parent,item){
+  const r=item.reserve,id=item.auth_id,held=r?.five_hold||r?.week_hold;
+  const limits=[r?.seven_day&&t('7 天')+' '+r.seven_day+'%',r?.five_hour&&t('5 小时')+' '+r.five_hour+'%'].filter(Boolean);
+  const label=held==='pending'?'等待额度':held?'保留中':'保留';
+  const button=add(parent,'button','button account-action account-reserve'+(held?' held':''),r?t(label)+' · '+limits.join(' / '):t('保留额度'));
+  button.type='button';button.id='account-reserve-'+encodeURIComponent(id);button.setAttribute('aria-haspopup','dialog');
+  button.disabled=Boolean(data?.persistence?.read_only);
+  button.onclick=()=>{
+    const target=accountTarget(id);if(!accountTargetCurrent(target)||actionJobs.has(id))return;
+    reserveDialog={target,returnFocus:button.id};
+    $('reserve-subtitle').textContent=t('账户：{name}',{name:target.name});
+    $('reserve-week').value=r?.seven_day??30;$('reserve-five').value=r?.five_hour??0;
+    $('reserve-off').hidden=!r;$('reserve-dialog').hidden=false;modalBackground();$('reserve-week').focus();
+  };
+}
+function closeReserve(){
+  if(!reserveDialog)return;const {returnFocus}=reserveDialog;reserveDialog=null;
+  $('reserve-dialog').hidden=true;modalBackground();restoreFocus(returnFocus);
+}
+async function saveReserve(off){
+  if(!reserveDialog)return;
+  const {target}=reserveDialog,{id,provider}=target,week=$('reserve-week'),five=$('reserve-five');
+  if(!off&&(!week.reportValidity()||!five.reportValidity()))return;
+  closeReserve();if(!accountTargetCurrent(target)||actionJobs.has(id)){await load();return;}
+  const job={kind:'reserve',key,target};++accountMutationSerial;actionJobs.set(id,job);syncAccountControls();showAccountError(id,null);
+  try{
+    const result=await api('reserve','POST',{auth_id:id,provider,seven_day:off?0:Number(week.value),five_hour:off?0:Number(five.value)});
+    if(await actionAuthChanged(id,job))return;
+    if(result?.reserve===undefined)throw failure('无法保存设置，请稍后重试。');
+    ++accountMutationSerial;
+    acceptSnapshot({...data,quotas:data.quotas.map(q=>q.auth_id===id?{...q,reserve:result.reserve}:q)});
+  }catch(err){
+    if(await actionAuthChanged(id,job))return;
+    if(err.auth){++loadSerial;loading=false;clearSnapshot(true,err.ui);syncControls();return;}
+    showAccountError(id,err.ui||'无法保存设置，请稍后重试。');
+  }finally{if(actionJobs.get(id)===job){actionJobs.delete(id);syncAccountControls();}}
+}
+$('reserve-save').onclick=()=>saveReserve(false);$('reserve-off').onclick=()=>saveReserve(true);
+$('reserve-cancel').onclick=closeReserve;$('reserve-dialog').onclick=e=>{if(e.target===$('reserve-dialog'))closeReserve();};
 let disableDialog=null;
 function renderDisableDialog(){
   $('disable-dialog').hidden=!disableDialog;modalBackground();if(!disableDialog)return;
@@ -1910,7 +1969,7 @@ async function runAccountWakeup(id){
   if(typeof id!=='string'||!id.trim()){showAccountError(id,'无效的账户标识。');return;}
   if(key!==guessKey()){await load();return;}
   const target=accountTarget(id);
-  if(!accountTargetCurrent(target)||target.disabled||wakeupTestBlocked(id)||resetDialog||disableDialog)return;
+  if(!accountTargetCurrent(target)||target.disabled||wakeupTestBlocked(id)||resetDialog||disableDialog||reserveDialog)return;
   // A wakeup-page test must use the model currently shown in the form.
   if(tab==='wakeup'&&wakeupForm.dirty&&(!await saveWakeupConfig(true)||!accountTargetCurrent(target)||wakeupTestBlocked(id)||resetDialog||disableDialog))return;
   const job={id,key,serial:loadSerial};wakeupAccountJobs.set(id,job);showAccountError(id,null);showAccountNote(id,null);syncAccountControls();renderWakeupPage(false);
@@ -2072,7 +2131,7 @@ async function openReset(id){
   if(typeof id!=='string'||!id.trim()){showAccountError(id,'无效的账户标识。');return;}
   if(key!==guessKey()){await load();return;}
   const target=accountTarget(id),q=list(data?.quotas).find(q=>q.auth_id===id);
-  if(!accountTargetCurrent(target)||target.disabled||!resetProvider(target.provider)||!(q.manual_reset_remaining>0||resetRetryable(target))||accountBusy(id)||resetDialog||disableDialog)return;
+  if(!accountTargetCurrent(target)||target.disabled||!resetProvider(target.provider)||!(q.manual_reset_remaining>0||resetRetryable(target))||accountBusy(id)||resetDialog||disableDialog||reserveDialog)return;
   showAccountError(id,null);showAccountNote(id,null);
   const pending=pendingRedeem.get(id);resetReturnFocus='account-reset-'+encodeURIComponent(id);
   resetDialog={id,target,name:target.name,serial:++resetSerial,status:pending?'retry':'loading',credits:[],count:null,selected:pending?pending.credit:null,token:pending?pending.token:null,error:null};
@@ -2094,6 +2153,7 @@ async function confirmReset(){
   await runReset(state.target,state.selected,state.token);
 }
 function resetDialogKey(e){
+  if(reserveDialog){if(e.key==='Escape'){e.preventDefault();closeReserve();}else trapModalFocus(e,$('reserve-card'));return;}
   if(disableDialog){if(e.key==='Escape'){e.preventDefault();closeDisable();}else trapModalFocus(e,$('disable-card'));return;}
   if(!resetDialog)return;
   if(e.key==='Escape'){e.preventDefault();closeReset();return;}
@@ -2172,7 +2232,7 @@ async function clearCooldown(id){
   if(typeof id!=='string'||!id.trim()){showAccountError(id,'无效的账户标识。');return;}
   if(key!==guessKey()){await load();return;}
   const target=accountTarget(id),q=list(data?.quotas).find(q=>q.auth_id===id);
-  if(!accountTargetCurrent(target)||target.disabled||q?.routing_cooling!==true||accountBusy(id)||resetDialog||disableDialog)return;
+  if(!accountTargetCurrent(target)||target.disabled||q?.routing_cooling!==true||accountBusy(id)||resetDialog||disableDialog||reserveDialog)return;
   const job={kind:'cooldown',key,target};++accountMutationSerial;actionJobs.set(id,job);showAccountError(id,null);showAccountNote(id,null);
   let cleared=false;
   try{
@@ -2198,7 +2258,7 @@ async function toggleAccount(id,disabled){
   if(typeof id!=='string'||!id.trim()){showAccountError(id,'无效的账户标识。');return;}
   if(key!==guessKey()){await load();return;}
   const target=accountTarget(id);
-  if(!accountTargetCurrent(target)||target.disabled===disabled||accountBusy(id)||resetDialog||disableDialog)return;
+  if(!accountTargetCurrent(target)||target.disabled===disabled||accountBusy(id)||resetDialog||disableDialog||reserveDialog)return;
   if(!disabled){await runAccountStatus(target,false);return;}
   disableDialog={id,target,returnFocus:'account-toggle-'+encodeURIComponent(id)};
   renderDisableDialog();$('disable-cancel').focus();
@@ -2309,6 +2369,7 @@ function renderQuotas(){
         else{const grid=add(panel,'div','windows');addWindow(grid,'5 小时','5h',item.five_hour);addWindow(grid,'7 天','7d',item.seven_day);}
         const secondary=add(panel,'div','account-secondary-actions');
         const toggle=add(secondary,'button','account-switch');toggle.type='button';toggle.setAttribute('role','switch');const track=add(toggle,'span','switch-track');track.setAttribute('aria-hidden','true');add(track,'span','switch-thumb');add(toggle,'span','');toggle.id='account-toggle-'+encodeURIComponent(id);toggle.onclick=()=>toggleAccount(item.auth_id,!item.disabled);
+        if(resetProvider(item.provider))reserveButton(secondary,item);
         let wakeup=null,wakeupToggle=null,clearCooldownButton=null;
         const showWakeupToggle=!item.disabled&&(Boolean(data?.wakeup?.config?.enabled)||isAccountWakeupExcluded(item.auth_id));
         if(!item.disabled){

@@ -36,7 +36,7 @@ func TestManagementRegisterRouteList(t *testing.T) {
 	if err := json.Unmarshal(dispatch("management.register", nil), &reg); err != nil {
 		t.Fatal(err)
 	}
-	want := [][2]string{{"GET", "/data"}, {"GET", "/history"}, {"POST", "/refresh"}, {"POST", "/refresh-account"}, {"POST", "/settings"}, {"POST", "/consume-reset"}, {"POST", "/reset-credits"}, {"POST", "/clear-cooldown"}, {"POST", "/wakeup/config"}, {"POST", "/wakeup/exclude"}, {"POST", "/wakeup/run"}}
+	want := [][2]string{{"GET", "/data"}, {"GET", "/history"}, {"POST", "/refresh"}, {"POST", "/refresh-account"}, {"POST", "/settings"}, {"POST", "/reserve"}, {"POST", "/consume-reset"}, {"POST", "/reset-credits"}, {"POST", "/clear-cooldown"}, {"POST", "/wakeup/config"}, {"POST", "/wakeup/exclude"}, {"POST", "/wakeup/run"}}
 	if len(reg.Result.Routes) != len(want) {
 		t.Fatalf("routes: %+v", reg.Result.Routes)
 	}

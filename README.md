@@ -86,6 +86,16 @@ The recent request table has a **Time** column with separate **First token** and
 
 Audited benchmark definitions differ: [vLLM](https://github.com/vllm-project/vllm/blob/193922d6ff5f7e213eacadd3cb7dd96612b30ed3/vllm/benchmarks/serve.py) and [SGLang](https://github.com/sgl-project/sglang/blob/78218194adf0c6bef69aa6f71919751fee9f3834/python/sglang/benchmark/serving.py) calculate TPOT as `(latency − TTFT) / (output tokens − 1)` with a shared client timing basis; its inverse is post-first-token speed. [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/10a60cf303566e10d6a7a2774c17d2085503d87b/tools/ui/src/lib/components/app/chat/ChatMessages/ChatMessageStatistics/ChatMessageStatistics.svelte) uses server-reported generation count/time. CPA 8.0.22 starts latency at reporter creation but may start TTFT at upstream transport and may fall back to the first packet. The plugin cannot derive an exact pure-decode interval from these two fields, so it does not pretend the subtraction is one.
 
+### Quota reserve (Codex and Claude)
+
+On an account card, open **Quota reserve** and save to opt in. New rules start with 30% remaining for seven days and no five-hour floor. Each field accepts 0 (off) or 1–99 (remaining percent). Either floor pauses CPA selection and plugin wakeups for this account; it does not disable the credential, spend a reset credit, or block direct chat. Only affected windows must recover. A successful provider sample showing 100% remaining or a confirmed new cycle above the floor releases that window. After restart, a missing configured window, a failed provider read or an expired snapshot (normal interval plus two minutes), the protected account waits for a successful quota check. Disable both limits to remove the rule. Rules and holds persist in `reserves.json` independently of usage history.
+
+This is a snapshot-based guard, not an exact cap. When CPA forwards [upstream response headers](https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.32/sdk/pluginapi/types.go#L2278-L2279) in a usage callback, matching Codex window percentages or Claude unified utilization can pause routing sooner. Headers never release a hold and are not saved. Codex normally refreshes every 15 minutes and Claude every 30; rate limiting, concurrent requests and ongoing streams can increase overshoot. Refresh the account manually to check sooner. If every eligible credential is held, no candidate is available.
+
+Use CPA 8.1.x and ensure Mini Usage runs before any scheduler that makes a final selection. It returns `Handled: false` with `ExcludeCandidates` across priority tiers; older hosts lacking exclusions (before 8.0.71), requests bypassing plugin selection and earlier final picks are not protected. See [CPA v8.1.32 scheduler chain](https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.32/internal/pluginhost/scheduler.go#L18-L63) and [candidate filtering](https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.32/sdk/cliproxy/auth/conductor_selection.go#L2835-L2865).
+
+Management: `POST /v0/management/plugins/cpa-mini-usage/reserve` with `{"auth_id":"example.json","provider":"codex","five_hour":0,"seven_day":30}`. The response and `/data` account expose `reserve` with both limits and optional `five_hold` / `week_hold` (reset timestamp, `unknown` for a hold without a known reset, or `pending` for missing data). Removal returns `{"reserve":null}`.
+
 ### Account actions
 
 Each quota card can manage its credential without switching to CPA's own pages:
@@ -342,6 +352,12 @@ Clear CPA routing cooldown automatically when reset cards are redeemed so reset 
 - **No double counting of redelivered usage**: records carrying a CPA request ID are counted once, including after a plugin restart. The ID is stored internally only and is not exposed by the API.
 - **Safe hot reload**: the plugin now supports CPA `plugin.quiesce`, pausing quota polling, Cron wakeups and compaction while CPA replaces it; a re-registration resumes them.
 - **Maintenance**: the cgo ABI is isolated in `abi_cgo.go` (Go tests run with `CGO_ENABLED=0`), and management routes use a single route table with unchanged responses.
+
+### v0.1.54
+
+- **Save quota for chat**: opt in per Claude or Codex account. Set independent five-hour and seven-day remaining balances; the initial suggestion is 30% weekly only. CPA routing and wakeups pause at the floor without disabling the account.
+- **Conservative recovery**: upstream quota headers can trigger an earlier hold. Missing, stale or failed quota checks pause protected accounts until verified. Rules survive restarts.
+- **Requires CPA 8.0.71+ for routing exclusions** (tested on 8.1.32). Place Mini Usage before schedulers that make a final pick. In-flight requests and delayed quota reporting can overshoot the floor.
 
 ## Optional CPA Plugin Store source
 

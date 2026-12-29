@@ -582,7 +582,7 @@ func sanitizeWakeupReason(reason string) string {
 		return wakeupErrAccountDis
 	}
 	switch reason {
-	case "", wakeupReasonWindow, wakeupReasonDisabled, wakeupReasonExcluded, wakeupReasonProviderOff, wakeupReasonExhausted,
+	case "", "quota_reserved", wakeupReasonWindow, wakeupReasonDisabled, wakeupReasonExcluded, wakeupReasonProviderOff, wakeupReasonExhausted,
 		wakeupErrHostUnavail, wakeupErrHostUnsupp, wakeupErrModelUnavail, wakeupErrRateLimited,
 		wakeupErrAuthFailed, wakeupErrRequestFailed, wakeupErrAccountDis, wakeupErrTOSViolation, wakeupErrAccountMiss:
 		return reason
@@ -1843,6 +1843,9 @@ func (e *Engine) wakeupEntry(
 	}
 	now := runNow().UTC()
 	ts := now.Format(time.RFC3339Nano)
+	if e.reserveFor(entry.ID, entry.Provider).held() {
+		return WakeupAccountResult{AuthID: entry.ID, Provider: entry.Provider, Name: entry.Name, Status: "skipped", Reason: "quota_reserved", At: ts}
+	}
 	key := wakeupRecordKey(entry.ID, entry.Provider)
 	e.mu.RLock()
 	quota := e.quotas[entry.ID]

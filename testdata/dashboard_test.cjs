@@ -150,7 +150,8 @@ for(const version of [1,2]) test(`reuse CPA v${version} encoded login without in
   assert.equal(requests[0].options.headers.Authorization,'Bearer test-only-key');
   assert.equal(requests[0].options.redirect,'error');
   const outsideWakeup=html.replace(/<section id="page-wakeup"[\s\S]*?<footer class="foot"/, '<footer class="foot"');
-  assert.equal((outsideWakeup.match(/<input\b/g)||[]).length,4);assert.match(html,/<input id="account-search" type="search"/);assert.equal((html.match(/type="date"/g)||[]).length,2);assert(!/type="password"/.test(html));assert(!/type="(?:password|text)"/.test(outsideWakeup));assert.match(html,/<input id="persistence-enabled" type="checkbox"/);assert.deepEqual(writes,[]);api.setLanguage('en');assert.deepEqual(writes,[['cpa-mini-usage-language','en']]);assert(!/sessionStorage\.setItem/.test(source));
+  assert.deepEqual([...outsideWakeup.matchAll(/<input id="(reserve-[^"]+)" type="number" min="0" max="99" step="1"/g)].map(m=>m[1]),['reserve-week','reserve-five']);
+  assert.equal((outsideWakeup.match(/<input\b/g)||[]).length,6);assert.match(html,/<input id="account-search" type="search"/);assert.equal((html.match(/type="date"/g)||[]).length,2);assert(!/type="password"/.test(html));assert(!/type="(?:password|text)"/.test(outsideWakeup));assert.match(html,/<input id="persistence-enabled" type="checkbox"/);assert.deepEqual(writes,[]);api.setLanguage('en');assert.deepEqual(writes,[['cpa-mini-usage-language','en']]);assert(!/sessionStorage\.setItem/.test(source));
 });
 test('cross-origin or corrupt CPA credentials are not reused', () => {
   for(const version of [1,2]){
@@ -2531,4 +2532,24 @@ test('manual clear replies cannot cross logout or credential replacement; auth f
   }
   const d=dashboard(login(),coolFetcher([],{'clear-cooldown':()=>reply({},401)}));await d.api.load();await d.api.clearCooldown('codex-a');
   assert(d.elements.get('dashboard').classes.has('needs-login'));assert(!panel(d.elements,'codex-a'));
+});
+
+test('quota reserve starts weekly only, supports two limits and can be removed',async()=>{
+  const calls=[],load=resetFetcher([]);
+  const d=dashboard(login(),async(url,options)=>{
+    if(!url.endsWith('/reserve'))return load(url,options);
+    const body=JSON.parse(options.body);calls.push(body);
+    return reply({reserve:body.seven_day?{...body,week_hold:'unknown'}:null});
+  });
+  await d.api.load();
+  const button=()=>d.document.getElementById('account-reserve-codex-a');
+  button().onclick();
+  const week=d.elements.get('reserve-week'),five=d.elements.get('reserve-five');
+  assert.equal(+week.value,30);assert.equal(+five.value,0);
+  week.reportValidity=five.reportValidity=()=>true;five.value='15';
+  await d.elements.get('reserve-save').onclick();
+  assert.deepEqual(calls,[{auth_id:'codex-a',provider:'codex',seven_day:30,five_hour:15}]);
+  assert.match(button().className,/held/);button().onclick();assert.equal(+five.value,15);
+  await d.elements.get('reserve-off').onclick();
+  assert.equal(calls[1].seven_day,0);assert.equal(calls[1].five_hour,0);assert.doesNotMatch(button().className,/held/);
 });

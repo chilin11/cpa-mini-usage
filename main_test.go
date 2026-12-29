@@ -20,6 +20,8 @@ func TestRegistrationMatchesCPA8022(t *testing.T) {
 						Name, Version, Author, GitHubRepository string
 					} `json:"metadata"`
 					Capabilities struct {
+						Scheduler     bool `json:"scheduler"`
+						Across        bool `json:"scheduler_across_priorities"`
 						UsagePlugin   bool `json:"usage_plugin"`
 						ManagementAPI bool `json:"management_api"`
 					} `json:"capabilities"`
@@ -32,7 +34,7 @@ func TestRegistrationMatchesCPA8022(t *testing.T) {
 			if !response.OK || meta.Name == "" || meta.Author == "" || meta.Version != pluginVersion || meta.GitHubRepository != "https://github.com/chilin11/cpa-mini-usage" {
 				t.Fatalf("CPA would reject registration: %+v", response)
 			}
-			if response.Result.SchemaVersion != 2 || !response.Result.Capabilities.UsagePlugin || !response.Result.Capabilities.ManagementAPI {
+			if !response.Result.Capabilities.Scheduler || !response.Result.Capabilities.Across || response.Result.SchemaVersion != 2 || !response.Result.Capabilities.UsagePlugin || !response.Result.Capabilities.ManagementAPI {
 				t.Fatalf("unexpected schema/capabilities: %+v", response.Result)
 			}
 		})

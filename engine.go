@@ -125,6 +125,7 @@ type routingCooldownState struct {
 }
 
 type QuotaView struct {
+	Reserve               *quotaReserve    `json:"reserve,omitempty"`
 	Provider              string           `json:"provider"`
 	AuthID                string           `json:"auth_id"`
 	Name                  string           `json:"name"`
@@ -223,6 +224,7 @@ type Snapshot struct {
 }
 
 type Engine struct {
+	reserves             atomic.Pointer[reserveRules]
 	mu                   sync.RWMutex
 	events               []Event
 	eventSequence        uint64
@@ -566,6 +568,9 @@ func (e *Engine) capture(data []byte) {
 	// failed, or replay around a plugin reload); count it once.
 	if e.duplicateRequestLocked(evt.RequestID, time.Now()) {
 		return
+	}
+	if e.reserves.Load() != nil {
+		e.reserveUsageLocked(e.canonicalAuth(authID), provider, when, getAny(m, "ResponseHeaders", "response_headers"))
 	}
 	e.eventSequence++
 	evt.sequence = e.eventSequence
@@ -928,7 +933,7 @@ func (e *Engine) snapshotLocked() Snapshot {
 		five, changedFive := e.resolveForecastLocked(q, "5h", now)
 		week, changedWeek := e.resolveForecastLocked(q, "7d", now)
 		forecastsChanged = forecastsChanged || changedFive || changedWeek
-		view := QuotaView{Provider: q.Provider, AuthID: q.AuthID, Name: q.Name, Five: five, Week: week, FetchedAt: q.FetchedAt, Error: q.Error, ManualResetRemaining: q.ManualResetRemaining, ManualResetDiagnostic: sanitizeManualResetDiagnostic(q.Provider, q.ManualResetRemaining, q.ManualResetDiagnostic), Disabled: q.Disabled, DisableReason: sanitizeDisableReason(q.Disabled, q.DisableReason)}
+		view := QuotaView{Reserve: e.reserveFor(q.AuthID, q.Provider), Provider: q.Provider, AuthID: q.AuthID, Name: q.Name, Five: five, Week: week, FetchedAt: q.FetchedAt, Error: q.Error, ManualResetRemaining: q.ManualResetRemaining, ManualResetDiagnostic: sanitizeManualResetDiagnostic(q.Provider, q.ManualResetRemaining, q.ManualResetDiagnostic), Disabled: q.Disabled, DisableReason: sanitizeDisableReason(q.Disabled, q.DisableReason)}
 		if !q.Disabled {
 			if rc, ok := e.routingCooldown[q.AuthID]; ok && rc.Cooling {
 				if rc.NextRetryAfter.IsZero() || rc.NextRetryAfter.After(now) {

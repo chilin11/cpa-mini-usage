@@ -169,6 +169,9 @@ func (e *Engine) shouldSkipBackgroundQuotaRefreshLocked(entry AuthEntry, now tim
 	if entry.Provider == "claude" && entry.Disabled {
 		return true
 	}
+	if r := e.reserveRule(entry.ID, entry.Provider); r != nil && r.freshUntil.IsZero() {
+		return false
+	}
 	if interval := providerQuotaInterval(entry.Provider); interval > quotaInterval {
 		if prior, ok := e.quotas[entry.ID]; ok && prior.Error == "" {
 			if fetchedAt, valid := parseWindowResetTime(prior.FetchedAt); valid && !prior.awaitingResetQuota(fetchedAt) && now.Sub(fetchedAt) < interval {
@@ -600,6 +603,9 @@ func (e *Engine) refreshAccountQuotaWith(entry AuthEntry, rpc func(string, any) 
 	fresh := AccountQuota{Provider: entry.Provider, AuthID: entry.ID, Name: entry.Name, Five: five, Week: week, FetchedAt: observedAt.Format(time.RFC3339Nano), ManualResetRemaining: resetRemaining, ManualResetDiagnostic: resetDiagnostic, Disabled: entry.Disabled, DisableReason: sanitizeDisableReason(entry.Disabled, entry.DisableReason)}
 	e.carryResetForecastsLocked(prior, &fresh, observedAt)
 	e.quotas[entry.ID] = fresh
+	if r := e.reserveRule(entry.ID, entry.Provider); r != nil && !now.Before(r.signalAt) {
+		e.observeReserveLocked(fresh)
+	}
 	e.rememberQuotaForecastsLocked(fresh, observedAt)
 	e.updateWakeupObservedResetLocked(e.quotas[entry.ID])
 	if state, ok := e.accountRefresh[entry.ID]; ok {
@@ -739,6 +745,7 @@ func (e *Engine) recordQuotaError(a AuthEntry, message string) {
 		e.accountRefresh[a.ID] = state
 	}
 	e.quotas[a.ID] = prior
+	e.observeReserveLocked(prior)
 	e.names[a.ID] = a.Name
 	e.persistQuotasLocked()
 }
