@@ -230,10 +230,7 @@ func (e *Engine) reservePick(body []byte) []byte {
 // A usage callback can arrive late or out of order. It can tighten a rule,
 // never reopen it or extend the lifetime of a successful quota read.
 func (e *Engine) reserveUsageLocked(id, provider string, requested time.Time, raw any) {
-	headers, ok := raw.(map[string]any)
-	if !ok || len(headers) == 0 {
-		return
-	}
+	headers, _ := raw.(map[string]any)
 	rule := e.reserveRule(id, provider)
 	if rule == nil {
 		return
@@ -256,6 +253,28 @@ func (e *Engine) reserveUsageLocked(id, provider string, requested time.Time, ra
 		return ""
 	}
 	next := *rule
+	var delay time.Duration
+	consider := func(limit int, used, scale float64) {
+		if limit == 0 || used < float64(100-limit-15)/scale {
+			return
+		}
+		interval := 30 * time.Second
+		if provider == "claude" {
+			interval = 5 * time.Minute
+		} else if used >= float64(100-limit-5)/scale {
+			interval = 15 * time.Second
+		}
+		if delay == 0 || interval < delay {
+			delay = interval
+		}
+	}
+	if q.Five != nil {
+		consider(rule.Five, q.Five.Used, 1)
+	}
+	if q.Week != nil {
+		consider(rule.Week, q.Week.Used, 1)
+	}
+	fiveSeen, weekSeen := rule.Five == 0, rule.Week == 0
 	apply := func(week bool, used, reset string, scale float64) {
 		limit, hold, window := next.Five, &next.FiveHold, q.Five
 		if week {
@@ -265,14 +284,26 @@ func (e *Engine) reserveUsageLocked(id, provider string, requested time.Time, ra
 			return
 		}
 		n, err := strconv.ParseFloat(used, 64)
-		if err != nil || !(n >= float64(100-limit)/scale && n <= 100/scale) {
+		if err != nil || !(n >= 0 && n <= 100/scale) {
 			return
 		}
+		var end time.Time
 		if epoch, err := strconv.ParseInt(reset, 10, 64); err == nil && epoch > 0 && epoch < 253402300800 {
-			end := time.Unix(epoch, 0).UTC()
+			end = time.Unix(epoch, 0).UTC()
 			if !end.After(now) {
 				return
 			}
+		}
+		if week {
+			weekSeen = true
+		} else {
+			fiveSeen = true
+		}
+		consider(limit, n, scale)
+		if n < float64(100-limit)/scale {
+			return
+		}
+		if !end.IsZero() {
 			*hold = end.Format(time.RFC3339)
 			return
 		}
@@ -298,8 +329,80 @@ func (e *Engine) reserveUsageLocked(id, provider string, requested time.Time, ra
 			}
 		}
 	}
-	if next != *rule {
+	if next.held() && (next.FiveHold != rule.FiveHold || next.WeekHold != rule.WeekHold) {
 		next.signalAt = now
+	}
+	// Count from the last provider read, not the latest request: a busy account
+	// must never push its own deadline further into the future.
+	if delay == 0 && (!fiveSeen || !weekSeen) {
+		delay = 3 * time.Minute
+		if provider == "claude" {
+			delay = 10 * time.Minute
+		}
+	}
+	if !next.held() && delay > 0 {
+		if at, ok := parseWindowResetTime(q.FetchedAt); ok {
+			if deadline := at.Add(delay); deadline.Before(next.freshUntil) {
+				next.freshUntil = deadline
+			}
+		}
+	}
+	if next != *rule {
 		e.saveReserveLocked(id, next, true)
+	}
+}
+
+func (e *Engine) reserveDueLocked(id string, now time.Time) bool {
+	q, ok := e.quotas[id]
+	if !ok || q.Disabled || now.Before(e.quotaBackoff[id].Until) {
+		return false
+	}
+	r := e.reserveRule(id, q.Provider)
+	return r != nil && !r.held() && !now.Before(r.freshUntil)
+}
+
+func (e *Engine) checkReserveDeadlines(now time.Time, rpc func(string, any) (any, error), read func(AuthEntry) bool) {
+	rules := e.reserves.Load()
+	if rules == nil || len(*rules) == 0 || e.quiesced.Load() {
+		return
+	}
+	e.mu.RLock()
+	// Give the regular all-account batch first access to refreshMu.
+	if e.quotaRefreshing || now.Sub(e.lastRefresh) >= quotaInterval {
+		e.mu.RUnlock()
+		return
+	}
+	slots := 4
+	for _, state := range e.accountRefresh {
+		if state.Refreshing {
+			slots--
+		}
+	}
+	var due []string
+	for id := range *rules {
+		if len(due) >= slots {
+			break
+		}
+		state := e.accountRefresh[id]
+		if state.Error != "" {
+			if last, ok := parseWindowResetTime(state.FinishedAt); ok && now.Sub(last) < time.Minute {
+				continue
+			}
+		}
+		if !state.Refreshing && e.reserveDueLocked(id, now) {
+			due = append(due, id)
+		}
+	}
+	e.mu.RUnlock()
+	for _, id := range due {
+		e.beginAccountRefresh(id, rpc, func(entry AuthEntry) bool {
+			e.mu.RLock()
+			valid := !e.quiesced.Load() && !entry.Disabled && entry.Provider == e.quotas[id].Provider && e.reserveDueLocked(id, now)
+			e.mu.RUnlock()
+			if !valid {
+				return true
+			}
+			return read(entry)
+		})
 	}
 }

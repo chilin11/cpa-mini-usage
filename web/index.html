@@ -387,7 +387,7 @@ tbody tr:focus-within>td{background:var(--hover)}
 <main id="dashboard">
 <header class="masthead">
   <div>
-    <div class="brandline"><span>CPA Mini Usage</span><span class="version">v0.1.54</span></div>
+    <div class="brandline"><span>CPA Mini Usage</span><span class="version">v0.1.55</span></div>
     <h1 data-i18n="用量与额度">用量与额度</h1>
   </div>
 </header>
@@ -584,7 +584,7 @@ tbody tr:focus-within>td{background:var(--hover)}
     <label class="reserve-field"><span data-i18n="7 天">7 天</span><input id="reserve-week" type="number" min="0" max="99" step="1" inputmode="numeric" required>%</label>
     <label class="reserve-field"><span data-i18n="5 小时">5 小时</span><input id="reserve-five" type="number" min="0" max="99" step="1" inputmode="numeric" required>%</label>
     <p class="modal-sub" id="reserve-hint" data-i18n="0 表示不限。任一窗口剩余量达到或低于保留值时，暂停 CPA 调度和唤醒，直到触线窗口重置。官网聊天不受影响。">0 表示不限。任一窗口剩余量达到或低于保留值时，暂停 CPA 调度和唤醒，直到触线窗口重置。官网聊天不受影响。</p>
-    <p class="modal-warning" data-i18n="按额度快照判断，可能低于保留值。Codex 约每 15 分钟、Claude 约每 30 分钟刷新。缺少所选窗口数据时暂停调度。">按额度快照判断，可能低于保留值。Codex 约每 15 分钟、Claude 约每 30 分钟刷新。缺少所选窗口数据时暂停调度。</p>
+    <p class="modal-warning" data-i18n="接近保留值时会提前复查，等待核实时暂停调度。已发出的请求和额度更新延迟仍可能让余额低于保留值。">接近保留值时会提前复查，等待核实时暂停调度。已发出的请求和额度更新延迟仍可能让余额低于保留值。</p>
     <div class="modal-actions"><button class="button" type="button" id="reserve-off" data-i18n="关闭保留">关闭保留</button><button class="button" type="button" id="reserve-cancel" data-i18n="取消">取消</button><button class="button" type="button" id="reserve-save" data-i18n="保存">保存</button></div>
   </div>
 </div>
@@ -625,7 +625,7 @@ const languageStorage='cpa-mini-usage-language',cpaLanguageStorage='cli-proxy-la
 const translations={
   '保存':'Save','保留额度':'Quota reserve','关闭保留':'Turn off reserve','保留':'Reserve','保留中':'On hold','等待额度':'Waiting for quota','已保留额度，跳过唤醒。':'Quota reserved; wakeup skipped.',
   '0 表示不限。任一窗口剩余量达到或低于保留值时，暂停 CPA 调度和唤醒，直到触线窗口重置。官网聊天不受影响。':'0 means no limit. When either balance reaches or falls below its reserve, CPA routing and wakeups pause until the affected windows reset. Direct chat is unaffected.',
-  '按额度快照判断，可能低于保留值。Codex 约每 15 分钟、Claude 约每 30 分钟刷新。缺少所选窗口数据时暂停调度。':'Balances can fall below the reserve between checks (Codex ~15 min, Claude ~30 min). Missing window data pauses routing.',
+  '接近保留值时会提前复查，等待核实时暂停调度。已发出的请求和额度更新延迟仍可能让余额低于保留值。':'Active accounts are checked sooner near the reserve. Routing pauses while awaiting verification. In-flight requests and delayed updates can still bring balances below the reserve.',
   '中文':'Chinese','英语':'English',
   '按供应商分组；排序仅在组内生效，然后统一分页。':'Grouped by provider; sort within each group before shared pagination.','显示 {shown} / {total} 个匹配账户':'Showing {shown} / {total} matching accounts',
   '账户浏览':'Browse accounts','搜索账户（名称、邮箱或 ID）':'Search accounts (name, email or ID)','账户状态':'Account status','全部账户':'All accounts','仅已启用':'Enabled only','仅已禁用':'Disabled only','排序':'Sort','默认顺序':'Default order','账户名称':'Account name','剩余额度从低到高':'Lowest remaining quota first','每页账户数':'Accounts per page','清除账户筛选':'Clear account filters','账户分页':'Account pagination','账户分页（底部）':'Account pagination (bottom)',

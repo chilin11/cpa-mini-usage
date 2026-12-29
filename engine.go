@@ -328,10 +328,12 @@ func (e *Engine) start() {
 		// just after a tick does not cost a whole extra refresh interval.
 		startupWakeup := time.NewTimer(5 * time.Second)
 		refreshTick := time.NewTicker(time.Minute)
+		reserveTick := time.NewTicker(5 * time.Second)
 		wakeupTick := time.NewTicker(wakeupCheckInterval)
 		tc := time.NewTicker(24 * time.Hour)
 		defer startupWakeup.Stop()
 		defer refreshTick.Stop()
+		defer reserveTick.Stop()
 		defer wakeupTick.Stop()
 		defer tc.Stop()
 		for {
@@ -347,6 +349,8 @@ func (e *Engine) start() {
 					e.kickRefresh(false)
 					go e.refreshPrices(false)
 				}
+			case <-reserveTick.C:
+				e.checkReserveDeadlines(time.Now(), hostRPC, e.refreshAccountQuota)
 			case <-wakeupTick.C:
 				if !e.quiesced.Load() {
 					e.checkWakeupSchedule()
@@ -517,7 +521,10 @@ func (e *Engine) capture(data []byte) {
 	}
 	detail, _ := getAny(m, "Detail", "detail").(map[string]any)
 	provider := normalizeProvider(str(m, "Provider", "provider", "ExecutorType", "executor_type"))
-	authID := str(m, "AuthID", "auth_id", "AuthIndex", "auth_index")
+	authID := str(m, "AuthID", "auth_id")
+	if authID == "" {
+		authID = str(m, "AuthIndex", "auth_index")
+	}
 	if authID == "" {
 		authID = "unattributed"
 	}

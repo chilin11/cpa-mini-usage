@@ -238,3 +238,116 @@ func TestReserveUsageDuringRead(t *testing.T) {
 		t.Fatal(string(raw))
 	}
 }
+
+func TestReserveActiveDeadlines(t *testing.T) {
+	for _, tc := range []struct {
+		provider string
+		used     float64
+		headers  string
+		delay    time.Duration
+	}{
+		{"codex", 59, `null`, 3 * time.Minute},
+		{"codex", 69.99, `null`, 30 * time.Second},
+		{"codex", 70, `null`, 15 * time.Second},
+		{"codex", 74.99, `null`, 15 * time.Second},
+		{"codex", 10, `{"X-Codex-Primary-Used-Percent":["70"],"X-Codex-Primary-Window-Minutes":["300"]}`, 15 * time.Second},
+		{"codex", 60, `null`, 30 * time.Second},
+		{"codex", 10, `{"X-Codex-Primary-Used-Percent":["61"],"X-Codex-Primary-Window-Minutes":["300"]}`, 30 * time.Second},
+		{"codex", 10, `{"X-Codex-Primary-Used-Percent":["12"],"X-Codex-Primary-Window-Minutes":["300"]}`, 17 * time.Minute},
+		{"claude", 59, `{}`, 10 * time.Minute},
+		{"claude", 60, `{}`, 5 * time.Minute},
+		{"claude", 10, `{"Anthropic-Ratelimit-Unified-5h-Utilization":["0.60"]}`, 5 * time.Minute},
+	} {
+		e := newEngine()
+		e.dir = t.TempDir()
+		e.persistence.Enabled = false
+		at := time.Now().UTC()
+		q := AccountQuota{AuthID: "a", Provider: tc.provider, Five: &QuotaWindow{Used: tc.used}, FetchedAt: at.Format(time.RFC3339Nano)}
+		e.quotas["a"] = q
+		e.aliases["idx"] = "a"
+		e.setReserve("a", quotaReserve{Provider: tc.provider, Five: 25})
+		if got := e.reserveFor("a", tc.provider).freshUntil.Sub(at); got != providerQuotaInterval(tc.provider)+2*time.Minute {
+			t.Fatalf("idle deadline %s", got)
+		}
+		for i := 0; i < 3; i++ {
+			e.capture([]byte(`{"AuthID":"","AuthIndex":"idx","Provider":"` + tc.provider + `","ResponseHeaders":` + tc.headers + `}`))
+		}
+		if got := e.reserveFor("a", tc.provider).freshUntil.Sub(at); got != tc.delay {
+			t.Fatalf("%+v deadline %s", tc, got)
+		}
+	}
+}
+
+func TestReserveRecheckPausesWhileVerifying(t *testing.T) {
+	e := newEngine()
+	e.dir = t.TempDir()
+	e.persistence.Enabled = false
+	now := time.Now().UTC()
+	e.lastRefresh = now.Add(-2 * time.Minute)
+	q := AccountQuota{AuthID: "a", Provider: "codex", Five: &QuotaWindow{Used: 64}, FetchedAt: e.lastRefresh.Format(time.RFC3339Nano)}
+	e.quotas["a"] = q
+	e.setReserve("a", quotaReserve{Provider: "codex", Five: 25})
+	e.capture([]byte(`{"AuthID":"a","Provider":"codex"}`))
+	if got := e.reserveFor("a", "codex").FiveHold; got != "pending" {
+		t.Fatalf("deadline missed: %q", got)
+	}
+	e.quotaBackoff["a"] = quotaBackoffState{Until: now.Add(time.Hour)}
+	e.checkReserveDeadlines(now, nil, nil)
+	if e.accountRefresh["a"].Refreshing {
+		t.Fatal("backoff ignored")
+	}
+	delete(e.quotaBackoff, "a")
+	e.quiesce()
+	e.checkReserveDeadlines(now, nil, nil)
+	e.resume()
+	if e.accountRefresh["a"].Refreshing {
+		t.Fatal("quiesce ignored")
+	}
+	rpc := func(string, any) (any, error) {
+		return map[string]any{"files": []any{map[string]any{"id": "a", "auth_index": "i", "provider": "codex"}}}, nil
+	}
+	started, release := make(chan struct{}), make(chan struct{})
+	e.checkReserveDeadlines(now, rpc, func(entry AuthEntry) bool {
+		close(started)
+		<-release
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		q.Five = &QuotaWindow{Used: 82}
+		q.FetchedAt = time.Now().UTC().Format(time.RFC3339Nano)
+		e.quotas[entry.ID] = q
+		e.observeReserveLocked(q)
+		return true
+	})
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("no targeted check")
+	}
+	e.checkReserveDeadlines(now, rpc, func(AuthEntry) bool { t.Error("duplicate read"); return false })
+	raw := e.reservePick([]byte(`{"Candidates":[{"ID":"a","Provider":"codex"}]}`))
+	close(release)
+	if string(raw) != `{"ok":true,"result":{"Handled":false,"ExcludeCandidates":["a"]}}` {
+		t.Fatal(string(raw))
+	}
+	if state := waitAccountRefresh(t, e, "a"); state.Error != "" {
+		t.Fatal(state.Error)
+	}
+	if got := e.reserveFor("a", "codex").FiveHold; got != "unknown" {
+		t.Fatalf("expected confirmed hold at 18%%, got %q", got)
+	}
+}
+
+func TestReserveClosestWindowWins(t *testing.T) {
+	e := newEngine()
+	e.dir = t.TempDir()
+	e.persistence.Enabled = false
+	at := time.Now().UTC()
+	e.quotas["a"] = AccountQuota{AuthID: "a", Provider: "codex", FetchedAt: at.Format(time.RFC3339Nano), Five: &QuotaWindow{Used: 60}, Week: &QuotaWindow{Used: 65}}
+	e.setReserve("a", quotaReserve{Provider: "codex", Five: 25, Week: 30})
+	e.capture([]byte(`{"AuthID":"a","Provider":"codex"}`))
+	r := e.reserveRule("a", "codex")
+	before, due := r.effective(at.Add(15*time.Second-time.Nanosecond)), r.effective(at.Add(15*time.Second))
+	if before.held() || !due.held() {
+		t.Fatalf("weekly 5-point gap should win over five-hour 15-point gap: %+v", r)
+	}
+}
