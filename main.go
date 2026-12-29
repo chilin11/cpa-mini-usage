@@ -9,7 +9,7 @@ import (
 )
 
 const pluginID = "cpa-mini-usage"
-const pluginVersion = "0.1.55"
+const pluginVersion = "0.1.56"
 
 var initOnce sync.Once
 var tracker = newEngine()

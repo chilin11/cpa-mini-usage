@@ -365,6 +365,11 @@ Clear CPA routing cooldown automatically when reset cards are redeemed so reset 
 - **Pause while verifying**: a local 5-second timer queues due account checks, respecting provider backoff. Missing usage headers shorten active snapshot lifetimes to 3 minutes for Codex and 10 minutes for Claude. Concurrent requests and delayed reporting can still overshoot the reserve.
 - Resolve usage by auth index when CPA sends an empty auth ID.
 
+### v0.1.56
+
+- Account cards now show when quota reserves pause routing and wakeups, with the reserve percentage and reset or verification status for each affected window.
+- Count and filter paused accounts. A pending check no longer masks a confirmed hold in the other window.
+
 ## Optional CPA Plugin Store source
 
 Once this project is in your own GitHub account and a `v0.1.0` GitHub Release has completed,

@@ -271,6 +271,8 @@ select:hover:not(:disabled){border-color:var(--edge)}
 .modal-card:focus{outline:none}
 .reserve-field{display:flex;align-items:center;gap:8px;font-size:14px}
 .reserve-field input{margin-left:auto;width:84px;padding:8px;border:1px solid var(--edge);border-radius:6px;color:var(--ink);background:var(--subtle);font:inherit}
+.reserve-status{margin:8px 10px 0;padding:7px 10px;border-left:3px solid var(--warm);background:var(--warm-soft);color:var(--warm);font-size:12px;line-height:1.6;overflow-wrap:anywhere}
+.reserve-count{color:var(--warm);font-weight:600}
 .account-reserve.held{color:var(--warm);background:var(--warm-soft);border-color:var(--warm)}
 #reserve-save{color:var(--accent);background:var(--accent-soft)}
 .modal-sub{font-size:12px;color:var(--muted);overflow-wrap:anywhere}
@@ -387,7 +389,7 @@ tbody tr:focus-within>td{background:var(--hover)}
 <main id="dashboard">
 <header class="masthead">
   <div>
-    <div class="brandline"><span>CPA Mini Usage</span><span class="version">v0.1.55</span></div>
+    <div class="brandline"><span>CPA Mini Usage</span><span class="version">v0.1.56</span></div>
     <h1 data-i18n="用量与额度">用量与额度</h1>
   </div>
 </header>
@@ -410,7 +412,7 @@ tbody tr:focus-within>td{background:var(--hover)}
   <section class="account-browser" aria-label="账户浏览">
     <div class="browse-fields">
       <label class="account-search" for="account-search"><span class="sr-only" data-i18n="搜索账户（名称、邮箱或 ID）">搜索账户（名称、邮箱或 ID）</span><input id="account-search" type="search" autocomplete="off" aria-controls="quota-cards" placeholder="搜索账户（名称、邮箱或 ID）"></label>
-      <label for="account-state"><span class="sr-only" data-i18n="账户状态">账户状态</span><select id="account-state"><option value="" data-i18n="全部账户">全部账户</option><option value="enabled" data-i18n="仅已启用">仅已启用</option><option value="disabled" data-i18n="仅已禁用">仅已禁用</option></select></label>
+      <label for="account-state"><span class="sr-only" data-i18n="账户状态">账户状态</span><select id="account-state"><option value="" data-i18n="全部账户">全部账户</option><option value="enabled" data-i18n="仅已启用">仅已启用</option><option value="disabled" data-i18n="仅已禁用">仅已禁用</option><option value="held" data-i18n="保留暂停中">保留暂停中</option></select></label>
       <label for="account-sort"><span class="sr-only" data-i18n="排序">排序</span><select id="account-sort" aria-describedby="account-sort-hint"><option value="default" data-i18n="默认顺序">默认顺序</option><option value="name" data-i18n="账户名称">账户名称</option><option value="remaining" data-i18n="剩余额度从低到高">剩余额度从低到高</option></select></label>
       <button id="account-clear" class="button" type="button" data-i18n="清除账户筛选">清除账户筛选</button>
     </div>
@@ -623,6 +625,7 @@ const $ = id => document.getElementById(id);
 const endpoint = '/v0/management/plugins/cpa-mini-usage/';
 const languageStorage='cpa-mini-usage-language',cpaLanguageStorage='cli-proxy-language';
 const translations={
+  '保留暂停中':'Paused by reserve','保留暂停：{n}':'Paused by reserve: {n}','已触发保留':'Reserve triggered','等待额度核实':'Awaiting quota verification','CPA 调度和唤醒已暂停':'CPA routing and wakeups paused','重置时间未知':'Reset time unknown','重置时间：{time}':'Reset: {time}',
   '保存':'Save','保留额度':'Quota reserve','关闭保留':'Turn off reserve','保留':'Reserve','保留中':'On hold','等待额度':'Waiting for quota','已保留额度，跳过唤醒。':'Quota reserved; wakeup skipped.',
   '0 表示不限。任一窗口剩余量达到或低于保留值时，暂停 CPA 调度和唤醒，直到触线窗口重置。官网聊天不受影响。':'0 means no limit. When either balance reaches or falls below its reserve, CPA routing and wakeups pause until the affected windows reset. Direct chat is unaffected.',
   '接近保留值时会提前复查，等待核实时暂停调度。已发出的请求和额度更新延迟仍可能让余额低于保留值。':'Active accounts are checked sooner near the reserve. Routing pauses while awaiting verification. In-flight requests and delayed updates can still bring balances below the reserve.',
@@ -1256,8 +1259,22 @@ function modalBackground(){
   $('dashboard').inert=Boolean(resetDialog||disableDialog||reserveDialog);
 }
 let reserveDialog=null;
+function reserveState({reserve:r}){
+  const holds=[r?.five_hold,r?.week_hold].filter(Boolean);
+  return holds.some(h=>h!=='pending')?'triggered':holds.length?'pending':'';
+}
+function reserveStatus(panel,item){
+  const state=reserveState(item);if(!state)return;
+  const r=item.reserve,box=add(panel,'div','reserve-status');
+  add(box,'strong','',t(state==='pending'?'等待额度核实':'已触发保留')+' · '+t('CPA 调度和唤醒已暂停'));
+  for(const [name,limit,hold] of [['5 小时',r.five_hour,r.five_hold],['7 天',r.seven_day,r.week_hold]]){
+    if(!hold)continue;
+    const detail=hold==='pending'?t('等待额度核实'):hold==='unknown'?t('重置时间未知'):t('重置时间：{time}',{time:when(hold)});
+    add(box,'div','',t(name)+' · '+t('保留')+' '+limit+'% · '+detail);
+  }
+}
 function reserveButton(parent,item){
-  const r=item.reserve,id=item.auth_id,held=r?.five_hold||r?.week_hold;
+  const r=item.reserve,id=item.auth_id,held=reserveState(item);
   const limits=[r?.seven_day&&t('7 天')+' '+r.seven_day+'%',r?.five_hour&&t('5 小时')+' '+r.five_hour+'%'].filter(Boolean);
   const label=held==='pending'?'等待额度':held?'保留中':'保留';
   const button=add(parent,'button','button account-action account-reserve'+(held?' held':''),r?t(label)+' · '+limits.join(' / '):t('保留额度'));
@@ -2326,7 +2343,11 @@ function renderQuotas(){
   const root=$('quota-cards'),all=list(data?.quotas),providerQuotas=all.filter(active),query=accountSearch.trim().toLowerCase();
   // Keep provider order independent of account sorting; sort the full groups before paging.
   const grouped=new Map();providerQuotas.forEach(q=>{if(!grouped.has(q.provider))grouped.set(q.provider,[]);});
-  providerQuotas.forEach(q=>{if((!query||[credentialName(q),q.name,q.auth_id].some(value=>String(value||'').toLowerCase().includes(query)))&&(!accountState||Boolean(q.disabled)===(accountState==='disabled')))grouped.get(q.provider).push(q);});
+  const heldCount=providerQuotas.filter(reserveState).length;
+  providerQuotas.forEach(q=>{
+    if(accountState==='held'?!reserveState(q):accountState&&Boolean(q.disabled)!==(accountState==='disabled'))return;
+    if(!query||[credentialName(q),q.name,q.auth_id].some(value=>String(value||'').toLowerCase().includes(query)))grouped.get(q.provider).push(q);
+  });
   const byName=(a,b)=>credentialName(a).localeCompare(credentialName(b),locale(),{numeric:true})||String(a.auth_id).localeCompare(String(b.auth_id));
   for(const accounts of grouped.values()){
     if(accountSort==='name')accounts.sort(byName);
@@ -2337,6 +2358,7 @@ function renderQuotas(){
   const start=accountPage*accountSize,quotas=matches.slice(start,start+accountSize);
   $('quota-count').textContent=data?fmt(providerQuotas.length):'—';
   $('account-results').textContent=data?t('显示 {start}–{end} / 匹配 {n} 个，共 {total} 个账户',{start:matches.length?start+1:0,end:start+quotas.length,n:fmt(matches.length),total:fmt(all.length)}):t('等待同步');
+  if(heldCount)add($('account-results'),'span','reserve-count',' · '+t('保留暂停：{n}',{n:fmt(heldCount)}));
   for(const suffix of ['','-bottom']){
     $('account-page'+suffix).textContent=(pages?accountPage+1:0)+' / '+pages;
     $('account-prev'+suffix).disabled=!data||accountPage===0;$('account-next'+suffix).disabled=!data||accountPage>=pages-1;
@@ -2364,6 +2386,7 @@ function renderQuotas(){
         }
         const actions=add(head,'div','account-actions'),primary=add(actions,'div','account-primary-actions');
         const button=add(primary,'button','button account-refresh');const refreshIcon=add(button,'span','refresh-icon','↻');refreshIcon.setAttribute('aria-hidden','true');const refreshLabel=add(button,'span','','刷新');button.type='button';button.id='account-refresh-'+encodeURIComponent(id);button.setAttribute('aria-label',t('刷新 {name} 的额度',{name:credentialName(item)}));button.title=button.getAttribute('aria-label');button.onclick=()=>refreshAccount(item.auth_id);
+        reserveStatus(panel,item);
         const error=add(panel,'p','account-error','');error.setAttribute('role','status');const note=add(panel,'p','account-note','');note.setAttribute('role','status');
         if(groups.length){const holder=add(panel,'div','group-grid');groups.forEach(g=>{const box=add(holder,'div','group');const head=add(box,'div','window-group');const label=add(head,'h4','',groupName(g));label.title=t('此分组按模型系列统计本机观测用量。');const grid=add(box,'div','windows');addWindow(grid,'5 小时','5h',g.five_hour);addWindow(grid,'7 天','7d',g.seven_day);});}
         else{const grid=add(panel,'div','windows');addWindow(grid,'5 小时','5h',item.five_hour);addWindow(grid,'7 天','7d',item.seven_day);}
