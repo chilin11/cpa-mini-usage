@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1843,7 +1844,7 @@ func (e *Engine) wakeupEntry(
 	}
 	now := runNow().UTC()
 	ts := now.Format(time.RFC3339Nano)
-	if e.reserveFor(entry.ID, entry.Provider).held() {
+	if r := e.reserveFor(entry.ID, entry.Provider); r != nil && r.awaitingVerification() {
 		return WakeupAccountResult{AuthID: entry.ID, Provider: entry.Provider, Name: entry.Name, Status: "skipped", Reason: "quota_reserved", At: ts}
 	}
 	key := wakeupRecordKey(entry.ID, entry.Provider)
@@ -2202,6 +2203,9 @@ func (e *Engine) tryWakeupModels(
 	return lastModel, lastErr, wakeupSendAttempt{}
 }
 
+// Only an in-flight plugin wakeup may use the reserve, never concurrent client requests.
+var wakeupScopes sync.Map // caller_scope -> pinned auth ID
+
 // executeWakeupModel sends one minimal chat request pinned to entry.ID via CPA's
 // native host.model.execute callback so OAuth token refresh, provider headers,
 // cloaking, and credential-scoped proxies are all handled by CPA itself.
@@ -2249,6 +2253,16 @@ func executeWakeupModel(entry AuthEntry, model string, message string, rpc func(
 		"body":            payload,
 		"forced_provider": forcedProvider,
 		"auth_id":         entry.ID,
+	}
+	if entry.Provider == "codex" || entry.Provider == "claude" {
+		var nonce [16]byte
+		if _, err := rand.Read(nonce[:]); err != nil {
+			return model, wakeupErrRequestFailed
+		}
+		scope := fmt.Sprintf("cpa-mini-usage-wakeup-%x", nonce)
+		wakeupScopes.Store(scope, entry.ID)
+		defer wakeupScopes.Delete(scope)
+		req["caller_scope"] = scope
 	}
 	data, err := rpc("host.model.execute", req)
 	if err != nil {

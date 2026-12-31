@@ -52,8 +52,13 @@ func TestReserveRoutingAndRecovery(t *testing.T) {
 	check(true)
 	e.recordQuotaError(AuthEntry{ID: "a", Provider: "claude"}, "unavailable")
 	check(true)
-	result := e.wakeupEntry(AuthEntry{ID: "a", Provider: "claude"}, defaultWakeupConfig(), "account", "", time.Now, wakeupSentRecord{}, nil, nil)
-	if result.Status != "skipped" || result.Reason != "quota_reserved" {
+	cfg := defaultWakeupConfig()
+	cfg.Models["claude"] = "claude-custom-model"
+	result := e.wakeupEntry(AuthEntry{ID: "a", Provider: "claude"}, cfg, "account", "", time.Now, wakeupSentRecord{}, nil, func(_ AuthEntry, model, _ string, _ func(string, any) (any, error)) (string, string) {
+		check(true)
+		return model, ""
+	})
+	if result.Status != "sent" {
 		t.Fatal(result)
 	}
 	restart := newEngine()
@@ -89,6 +94,65 @@ func TestReserveRoutingAndRecovery(t *testing.T) {
 	restart.storageReadFailed = false
 	set(`{"auth_id":"a","provider":"claude","seven_day":0,"five_hour":0}`, 200)
 	check(false)
+}
+
+func TestReserveOnlyAllowsPinnedWakeup(t *testing.T) {
+	for _, provider := range []string{"codex", "claude"} {
+		for _, trigger := range []string{"account", "schedule"} {
+			e := newEngine()
+			e.dir = t.TempDir()
+			entry := AuthEntry{ID: "a", Provider: provider}
+			cfg := defaultWakeupConfig()
+			cfg.Models[provider] = "custom-model"
+			q := AccountQuota{AuthID: entry.ID, Provider: provider, FetchedAt: time.Now().UTC().Format(time.RFC3339Nano), Week: &QuotaWindow{Used: 80}}
+			e.quotas[entry.ID] = q
+			e.setReserve(entry.ID, quotaReserve{Provider: provider, Week: 30})
+			check := func(scope, pinned string, blocked bool) {
+				t.Helper()
+				body, _ := json.Marshal(map[string]any{
+					"Options":    map[string]any{"Metadata": map[string]string{"caller_scope": scope, "pinned_auth_id": pinned}},
+					"Candidates": []map[string]string{{"ID": entry.ID, "Provider": provider}},
+				})
+				var env struct {
+					OK     bool
+					Result struct{ ExcludeCandidates []string }
+				}
+				raw := e.reservePick(body)
+				if json.Unmarshal(raw, &env) != nil || !env.OK || (len(env.Result.ExcludeCandidates) != 0) != blocked {
+					t.Fatalf("%s %s blocked=%t: %s", provider, trigger, blocked, raw)
+				}
+			}
+			var scope string
+			rpc := func(method string, arg any) (any, error) {
+				req := arg.(map[string]any)
+				if method != "host.model.execute" || req["auth_id"] != entry.ID {
+					t.Fatal(method, req)
+				}
+				scope = req["caller_scope"].(string)
+				check(scope, entry.ID, false)
+				check(scope, "other", true)
+				check("", entry.ID, true)
+				check("unrelated", entry.ID, true)
+				return map[string]any{"status_code": float64(200)}, nil
+			}
+			run := func() WakeupAccountResult {
+				return e.wakeupEntry(entry, cfg, trigger, "slot", time.Now, wakeupSentRecord{}, rpc, executeWakeupModel)
+			}
+			if res := run(); res.Status != "sent" || scope == "" {
+				t.Fatalf("%s %s: %+v", provider, trigger, res)
+			}
+			check(scope, entry.ID, true)
+			q.Week = &QuotaWindow{Used: 100, ResetAt: time.Now().Add(time.Hour).Format(time.RFC3339)}
+			e.quotas[entry.ID] = q
+			if res := run(); res.Status != "exhausted" {
+				t.Fatal(res)
+			}
+			e.setReserve(entry.ID, quotaReserve{Provider: provider, Five: 10, Week: 30})
+			if res := run(); res.Reason != "quota_reserved" {
+				t.Fatal(res)
+			}
+		}
+	}
 }
 
 func TestReserveMissingWindowAndCodex(t *testing.T) {

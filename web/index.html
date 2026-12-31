@@ -389,7 +389,7 @@ tbody tr:focus-within>td{background:var(--hover)}
 <main id="dashboard">
 <header class="masthead">
   <div>
-    <div class="brandline"><span>CPA Mini Usage</span><span class="version">v0.1.57</span></div>
+    <div class="brandline"><span>CPA Mini Usage</span><span class="version">v0.1.58</span></div>
     <h1 data-i18n="用量与额度">用量与额度</h1>
   </div>
 </header>
@@ -585,7 +585,7 @@ tbody tr:focus-within>td{background:var(--hover)}
     <p id="reserve-subtitle" class="modal-sub"></p>
     <label class="reserve-field"><span data-i18n="7 天">7 天</span><input id="reserve-week" type="number" min="0" max="99" step="1" inputmode="numeric" required>%</label>
     <label class="reserve-field"><span data-i18n="5 小时">5 小时</span><input id="reserve-five" type="number" min="0" max="99" step="1" inputmode="numeric" required>%</label>
-    <p class="modal-sub" id="reserve-hint" data-i18n="0 表示不限。任一窗口剩余量达到或低于保留值时，暂停 CPA 调度和唤醒，直到触线窗口重置。官网聊天不受影响。">0 表示不限。任一窗口剩余量达到或低于保留值时，暂停 CPA 调度和唤醒，直到触线窗口重置。官网聊天不受影响。</p>
+    <p class="modal-sub" id="reserve-hint" data-i18n="0 表示不限。任一窗口剩余量达到或低于保留值时，暂停 CPA 普通调度，直到触线窗口重置。手动和定时唤醒可使用保留额度，官网聊天不受影响。">0 表示不限。任一窗口剩余量达到或低于保留值时，暂停 CPA 普通调度，直到触线窗口重置。手动和定时唤醒可使用保留额度，官网聊天不受影响。</p>
     <p class="modal-warning" data-i18n="提前复查不暂停调度。没有有效额度数据或数据过期时，暂停调度和唤醒。已发出的请求和额度更新延迟仍可能让余额低于保留值。">提前复查不暂停调度。没有有效额度数据或数据过期时，暂停调度和唤醒。已发出的请求和额度更新延迟仍可能让余额低于保留值。</p>
     <div class="modal-actions"><button class="button" type="button" id="reserve-off" data-i18n="关闭保留">关闭保留</button><button class="button" type="button" id="reserve-cancel" data-i18n="取消">取消</button><button class="button" type="button" id="reserve-save" data-i18n="保存">保存</button></div>
   </div>
@@ -625,9 +625,9 @@ const $ = id => document.getElementById(id);
 const endpoint = '/v0/management/plugins/cpa-mini-usage/';
 const languageStorage='cpa-mini-usage-language',cpaLanguageStorage='cli-proxy-language';
 const translations={
-  '保留暂停中':'Paused by reserve','保留暂停：{n}':'Paused by reserve: {n}','已触发保留':'Reserve triggered','等待额度核实':'Awaiting quota verification','CPA 调度和唤醒已暂停':'CPA routing and wakeups paused','重置时间未知':'Reset time unknown','重置时间：{time}':'Reset: {time}',
-  '保存':'Save','保留额度':'Quota reserve','关闭保留':'Turn off reserve','保留':'Reserve','保留中':'On hold','等待额度':'Waiting for quota','已保留额度，跳过唤醒。':'Quota reserved; wakeup skipped.',
-  '0 表示不限。任一窗口剩余量达到或低于保留值时，暂停 CPA 调度和唤醒，直到触线窗口重置。官网聊天不受影响。':'0 means no limit. When either balance reaches or falls below its reserve, CPA routing and wakeups pause until the affected windows reset. Direct chat is unaffected.',
+  '保留暂停中':'Paused by reserve','保留暂停：{n}':'Paused by reserve: {n}','已触发保留':'Reserve triggered','普通调度已暂停，唤醒可用保留额度':'Normal routing paused; wakeups may use the reserve','等待额度核实':'Awaiting quota verification','CPA 调度和唤醒已暂停':'CPA routing and wakeups paused','重置时间未知':'Reset time unknown','重置时间：{time}':'Reset: {time}',
+  '保存':'Save','保留额度':'Quota reserve','关闭保留':'Turn off reserve','保留':'Reserve','保留中':'On hold','等待额度':'Waiting for quota','等待额度核实，跳过唤醒。':'Awaiting quota verification; wakeup skipped.',
+  '0 表示不限。任一窗口剩余量达到或低于保留值时，暂停 CPA 普通调度，直到触线窗口重置。手动和定时唤醒可使用保留额度，官网聊天不受影响。':'0 means no limit. When either balance reaches or falls below its reserve, normal CPA routing pauses until the affected windows reset. Manual and scheduled wakeups may use the reserve. Direct chat is unaffected.',
   '提前复查不暂停调度。没有有效额度数据或数据过期时，暂停调度和唤醒。已发出的请求和额度更新延迟仍可能让余额低于保留值。':'Early checks do not pause routing. Routing and wakeups pause if quota data is unavailable or stale. In-flight requests and delayed updates can still bring balances below the reserve.',
   '中文':'Chinese','英语':'English',
   '按供应商分组；排序仅在组内生效，然后统一分页。':'Grouped by provider; sort within each group before shared pagination.','显示 {shown} / {total} 个匹配账户':'Showing {shown} / {total} matching accounts',
@@ -843,7 +843,7 @@ function setStatus(text){statusKey=text;updateHeaderStatus();}
 function errorKey(raw,fallback='同步失败，可手动重试。'){
   const text=String(raw||'');
   if(translations[text])return text;
-  const known={'invalid_auth_id':'无效的账户标识。','account_not_found':'未找到账户。','refresh_busy':'已有额度刷新正在进行，请稍后重试。','quota endpoint failed':'额度接口不可用。','quota response too large':'额度响应过大。','quota response invalid':'额度响应格式异常。','missing quota windows':'缺少额度窗口。','missing rate_limit':'缺少额度窗口。','quota windows missing':'缺少额度窗口。','endpoint not permitted':'额度端点不允许访问。','no supported models':'没有支持的模型。','host callbacks unavailable':'主机接口不可用。','invalid_redeem_request_id':'重置请求无效，请重试。','invalid_credit_id':'重置卡标识无效。','reset credits unavailable':'重置卡读取失败，请稍后重试。','reset credits invalid':'重置卡明细格式异常。','reset_unsupported':'此账户不支持重置卡。','reset_busy':'重置卡请求正在处理中。','reset endpoint unavailable':'重置接口不可用，请稍后重试。','reset response invalid':'重置接口响应格式异常。','reset_rate_limited':'重置请求过于频繁，请稍后重试。','invalid_confirmation_token':'重置确认凭据无效，请重新打开弹窗后再试。','account_disabled':'账户已禁用，无法使用重置卡。','wakeup_account_disabled':'该账户已被禁用，无法唤醒。','tos_violation':'上游返回服务条款限制（TOS_VIOLATION），CPA 已自动停用此账户，请检查 CPA 凭证详情或申诉。','reset_auth_failed':'该账户 OAuth 授权已失效或权限不足，请在 CPA 中重新登录或刷新后重试。','reset_account_changed':'该账户凭证已变更，请重新打开重置弹窗核对后再试。','reset_unconfirmed':'上次重置结果未能确认，请再次点击“使用重置卡”用同一请求安全重试。','reset organization unavailable':'无法读取账户所属组织信息，请稍后重试。','claude_reset_cli_version':'客户端版本过旧，暂不支持读取 Claude 重置卡。','claude_reset_surface':'当前请求身份未获 Claude 重置卡接口认可。','claude_reset_not_eligible':'当前账户不符合 Claude 重置卡使用条件。','Credential could not be read':'凭证无法读取。','OAuth access token unavailable':'OAuth 访问令牌不可用。','auth file not found':'未找到账户。','Quota endpoint unavailable':'额度接口不可用。','Quota endpoint rate limited':'额度查询触发上游限流（429），已自动退避，不影响模型正常使用。','Quota response was not recognized':'额度响应格式异常。','quota groups missing':'缺少额度窗口。','Antigravity project ID unavailable':'缺少 Antigravity 项目 ID。','OAuth access token expired; CPA refreshes it automatically':'OAuth 访问令牌已过期，CPA 会自动刷新，请稍后重试。','invalid_wakeup_config':'唤醒配置无效，请检查时间点与模型名称。','wakeup_busy':'已有唤醒任务正在进行，请稍后重试。','wakeup_unsupported':'此账户不支持定时唤醒。','host_unsupported':'当前 CPA 版本不支持模型执行回调，请升级 CPA 后重试。','host_list_unavailable':'主机接口不可用。','model_unavailable':'该账户下未找到可用唤醒模型，请在定时唤醒设置中指定模型。','rate_limited':'该账户额度已用完（429 / 冷却中）。','quota_exhausted':'该账户当前周期额度已用完。','auth_failed':'该账户 OAuth 授权已失效或权限不足，请在 CPA 中重新登录或刷新后重试。','request_failed':'唤醒请求失败，请稍后重试。','window_active':'5 小时窗口已激活，已跳过。','disabled':'该账户未启用，已跳过。','quota_reserved':'已保留额度，跳过唤醒。','excluded':'该账户已排除定时唤醒。','provider_disabled':'该服务商未开启定时唤醒。'};
+  const known={'invalid_auth_id':'无效的账户标识。','account_not_found':'未找到账户。','refresh_busy':'已有额度刷新正在进行，请稍后重试。','quota endpoint failed':'额度接口不可用。','quota response too large':'额度响应过大。','quota response invalid':'额度响应格式异常。','missing quota windows':'缺少额度窗口。','missing rate_limit':'缺少额度窗口。','quota windows missing':'缺少额度窗口。','endpoint not permitted':'额度端点不允许访问。','no supported models':'没有支持的模型。','host callbacks unavailable':'主机接口不可用。','invalid_redeem_request_id':'重置请求无效，请重试。','invalid_credit_id':'重置卡标识无效。','reset credits unavailable':'重置卡读取失败，请稍后重试。','reset credits invalid':'重置卡明细格式异常。','reset_unsupported':'此账户不支持重置卡。','reset_busy':'重置卡请求正在处理中。','reset endpoint unavailable':'重置接口不可用，请稍后重试。','reset response invalid':'重置接口响应格式异常。','reset_rate_limited':'重置请求过于频繁，请稍后重试。','invalid_confirmation_token':'重置确认凭据无效，请重新打开弹窗后再试。','account_disabled':'账户已禁用，无法使用重置卡。','wakeup_account_disabled':'该账户已被禁用，无法唤醒。','tos_violation':'上游返回服务条款限制（TOS_VIOLATION），CPA 已自动停用此账户，请检查 CPA 凭证详情或申诉。','reset_auth_failed':'该账户 OAuth 授权已失效或权限不足，请在 CPA 中重新登录或刷新后重试。','reset_account_changed':'该账户凭证已变更，请重新打开重置弹窗核对后再试。','reset_unconfirmed':'上次重置结果未能确认，请再次点击“使用重置卡”用同一请求安全重试。','reset organization unavailable':'无法读取账户所属组织信息，请稍后重试。','claude_reset_cli_version':'客户端版本过旧，暂不支持读取 Claude 重置卡。','claude_reset_surface':'当前请求身份未获 Claude 重置卡接口认可。','claude_reset_not_eligible':'当前账户不符合 Claude 重置卡使用条件。','Credential could not be read':'凭证无法读取。','OAuth access token unavailable':'OAuth 访问令牌不可用。','auth file not found':'未找到账户。','Quota endpoint unavailable':'额度接口不可用。','Quota endpoint rate limited':'额度查询触发上游限流（429），已自动退避，不影响模型正常使用。','Quota response was not recognized':'额度响应格式异常。','quota groups missing':'缺少额度窗口。','Antigravity project ID unavailable':'缺少 Antigravity 项目 ID。','OAuth access token expired; CPA refreshes it automatically':'OAuth 访问令牌已过期，CPA 会自动刷新，请稍后重试。','invalid_wakeup_config':'唤醒配置无效，请检查时间点与模型名称。','wakeup_busy':'已有唤醒任务正在进行，请稍后重试。','wakeup_unsupported':'此账户不支持定时唤醒。','host_unsupported':'当前 CPA 版本不支持模型执行回调，请升级 CPA 后重试。','host_list_unavailable':'主机接口不可用。','model_unavailable':'该账户下未找到可用唤醒模型，请在定时唤醒设置中指定模型。','rate_limited':'该账户额度已用完（429 / 冷却中）。','quota_exhausted':'该账户当前周期额度已用完。','auth_failed':'该账户 OAuth 授权已失效或权限不足，请在 CPA 中重新登录或刷新后重试。','request_failed':'唤醒请求失败，请稍后重试。','window_active':'5 小时窗口已激活，已跳过。','disabled':'该账户未启用，已跳过。','quota_reserved':'等待额度核实，跳过唤醒。','excluded':'该账户已排除定时唤醒。','provider_disabled':'该服务商未开启定时唤醒。'};
   if(text==='storage_write_failed')return '无法保存设置，请稍后重试。';
   if(known[text])return known[text];
   if(/host callback|invalid host response/.test(text))return '主机接口请求失败。';
@@ -1266,7 +1266,7 @@ function reserveState({reserve:r}){
 function reserveStatus(panel,item){
   const state=reserveState(item);if(!state)return;
   const r=item.reserve,box=add(panel,'div','reserve-status');
-  add(box,'strong','',t(state==='pending'?'等待额度核实':'已触发保留')+' · '+t('CPA 调度和唤醒已暂停'));
+  add(box,'strong','',t(state==='pending'?'等待额度核实':'已触发保留')+' · '+t(r.five_hold==='pending'||r.week_hold==='pending'?'CPA 调度和唤醒已暂停':'普通调度已暂停，唤醒可用保留额度'));
   for(const [name,limit,hold] of [['5 小时',r.five_hour,r.five_hold],['7 天',r.seven_day,r.week_hold]]){
     if(!hold)continue;
     const detail=hold==='pending'?t('等待额度核实'):hold==='unknown'?t('重置时间未知'):t('重置时间：{time}',{time:when(hold)});

@@ -27,6 +27,10 @@ type quotaReserve struct {
 type reserveRules map[string]quotaReserve
 
 func (r *quotaReserve) held() bool { return r != nil && (r.FiveHold != "" || r.WeekHold != "") }
+func (r quotaReserve) awaitingVerification() bool {
+	return r.FiveHold == "pending" || r.WeekHold == "pending"
+}
+
 func (r quotaReserve) valid() bool {
 	return (r.Provider == "codex" || r.Provider == "claude") && r.Five >= 0 && r.Five < 100 && r.Week >= 0 && r.Week < 100
 }
@@ -226,13 +230,29 @@ func (e *Engine) reservePick(body []byte) []byte {
 	}
 	var req struct {
 		Candidates []struct{ ID, Provider string }
+		Options    struct {
+			Metadata struct {
+				Scope  string `json:"caller_scope"`
+				Pinned string `json:"pinned_auth_id"`
+			}
+		}
 	}
 	if json.Unmarshal(body, &req) != nil {
 		return errorEnvelope("bad_request", "invalid scheduler request")
 	}
+	meta := req.Options.Metadata
+	wakeupID := ""
+	if meta.Scope != "" && meta.Pinned != "" {
+		if id, ok := wakeupScopes.Load(meta.Scope); ok && id == meta.Pinned {
+			wakeupID = meta.Pinned
+		}
+	}
 	now := time.Now()
 	for _, c := range req.Candidates {
 		if r, ok := (*rules)[c.ID]; ok && (r.held() || !now.Before(r.freshUntil)) && r.Provider == normalizeProvider(c.Provider) {
+			if c.ID == wakeupID && !r.effective(now).awaitingVerification() {
+				continue
+			}
 			result.ExcludeCandidates = append(result.ExcludeCandidates, c.ID)
 		}
 	}
