@@ -14,6 +14,8 @@ import (
 type quotaReserve struct {
 	// A restart must revalidate the balance before routing, even with history disabled.
 	freshUntil time.Time
+	recheckAt  time.Time // Usage may advance the next read, never the routing cutoff.
+	retryAt    time.Time
 	signalAt   time.Time
 	Provider   string `json:"provider"`
 	Five       int    `json:"five_hour"`
@@ -66,6 +68,8 @@ func reserveHold(limit int, hold string, w *QuotaWindow, at time.Time) string {
 func (r quotaReserve) observe(q AccountQuota) quotaReserve {
 	at, ok := parseWindowResetTime(q.FetchedAt)
 	r.freshUntil = at.Add(providerQuotaInterval(r.Provider) + 2*time.Minute)
+	r.recheckAt = r.freshUntil
+	r.retryAt = time.Time{}
 	if !ok || q.Error != "" || q.awaitingResetQuota(at) {
 		q.Five, q.Week = nil, nil
 	}
@@ -156,7 +160,13 @@ func (e *Engine) saveReserveLocked(id string, r quotaReserve, automatic bool) bo
 }
 
 func (e *Engine) observeReserveLocked(q AccountQuota) {
+	// A failed read neither invalidates a usable sample nor renews its lifetime.
 	if r := e.reserveRule(q.AuthID, q.Provider); r != nil {
+		if q.Error != "" {
+			r.retryAt = time.Now().Add(reserveMinInterval(q.Provider))
+			e.saveReserveLocked(q.AuthID, *r, true)
+			return
+		}
 		if next := r.observe(q); next != *r {
 			e.saveReserveLocked(q.AuthID, next, true)
 		}
@@ -190,6 +200,8 @@ func (e *Engine) setReserve(id string, r quotaReserve) map[string]any {
 	if old := e.reserveRule(id, r.Provider); old != nil {
 		r.signalAt = old.signalAt
 		r.freshUntil = old.freshUntil
+		r.recheckAt = old.recheckAt
+		r.retryAt = old.retryAt
 		if old.Five == r.Five {
 			r.FiveHold = old.FiveHold
 		}
@@ -258,11 +270,12 @@ func (e *Engine) reserveUsageLocked(id, provider string, requested time.Time, ra
 		if limit == 0 || used < float64(100-limit-15)/scale {
 			return
 		}
-		interval := 30 * time.Second
-		if provider == "claude" {
-			interval = 5 * time.Minute
-		} else if used >= float64(100-limit-5)/scale {
-			interval = 15 * time.Second
+		interval := reserveMinInterval(provider)
+		if provider == "codex" {
+			interval = 3 * time.Minute
+			if used >= float64(100-limit-5)/scale {
+				interval = time.Minute
+			}
 		}
 		if delay == 0 || interval < delay {
 			delay = interval
@@ -335,15 +348,15 @@ func (e *Engine) reserveUsageLocked(id, provider string, requested time.Time, ra
 	// Count from the last provider read, not the latest request: a busy account
 	// must never push its own deadline further into the future.
 	if delay == 0 && (!fiveSeen || !weekSeen) {
-		delay = 3 * time.Minute
+		delay = 5 * time.Minute
 		if provider == "claude" {
 			delay = 10 * time.Minute
 		}
 	}
 	if !next.held() && delay > 0 {
 		if at, ok := parseWindowResetTime(q.FetchedAt); ok {
-			if deadline := at.Add(delay); deadline.Before(next.freshUntil) {
-				next.freshUntil = deadline
+			if deadline := at.Add(delay); deadline.Before(next.recheckAt) {
+				next.recheckAt = deadline
 			}
 		}
 	}
@@ -352,13 +365,31 @@ func (e *Engine) reserveUsageLocked(id, provider string, requested time.Time, ra
 	}
 }
 
+func reserveMinInterval(provider string) time.Duration {
+	if provider == "claude" {
+		return 5 * time.Minute
+	}
+	return 2 * time.Minute
+}
+
+func (r quotaReserve) coolingDown(now time.Time, state AccountRefreshState) bool {
+	if now.Before(r.retryAt) {
+		return true
+	}
+	if state.Error != "" {
+		last, ok := parseWindowResetTime(state.FinishedAt)
+		return ok && now.Sub(last) < reserveMinInterval(r.Provider)
+	}
+	return false
+}
+
 func (e *Engine) reserveDueLocked(id string, now time.Time) bool {
 	q, ok := e.quotas[id]
 	if !ok || q.Disabled || now.Before(e.quotaBackoff[id].Until) {
 		return false
 	}
 	r := e.reserveRule(id, q.Provider)
-	return r != nil && !r.held() && !now.Before(r.freshUntil)
+	return r != nil && !r.held() && !now.Before(r.recheckAt) && !r.coolingDown(now, e.accountRefresh[id])
 }
 
 func (e *Engine) checkReserveDeadlines(now time.Time, rpc func(string, any) (any, error), read func(AuthEntry) bool) {
@@ -384,11 +415,6 @@ func (e *Engine) checkReserveDeadlines(now time.Time, rpc func(string, any) (any
 			break
 		}
 		state := e.accountRefresh[id]
-		if state.Error != "" {
-			if last, ok := parseWindowResetTime(state.FinishedAt); ok && now.Sub(last) < time.Minute {
-				continue
-			}
-		}
 		if !state.Refreshing && e.reserveDueLocked(id, now) {
 			due = append(due, id)
 		}

@@ -169,8 +169,18 @@ func (e *Engine) shouldSkipBackgroundQuotaRefreshLocked(entry AuthEntry, now tim
 	if entry.Provider == "claude" && entry.Disabled {
 		return true
 	}
-	if r := e.reserveRule(entry.ID, entry.Provider); r != nil && (r.freshUntil.IsZero() || (!r.held() && !now.Before(r.freshUntil))) {
-		return false
+	if r := e.reserveRule(entry.ID, entry.Provider); r != nil {
+		if r.coolingDown(now, e.accountRefresh[entry.ID]) {
+			return true
+		}
+		if r.freshUntil.IsZero() || (!r.held() && !now.Before(r.recheckAt)) {
+			return false
+		}
+		if prior := e.quotas[entry.ID]; prior.Provider == entry.Provider && !prior.awaitingResetQuota(now) {
+			if at, ok := parseWindowResetTime(prior.FetchedAt); ok && !at.After(now) && now.Sub(at) < reserveMinInterval(entry.Provider) {
+				return true
+			}
+		}
 	}
 	if interval := providerQuotaInterval(entry.Provider); interval > quotaInterval {
 		if prior, ok := e.quotas[entry.ID]; ok && prior.Error == "" {

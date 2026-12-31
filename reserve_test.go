@@ -205,7 +205,12 @@ func TestReserveFailsClosedOnlyForConfiguredAccounts(t *testing.T) {
 	check(restarted, false)
 	restarted.persistence.Enabled = false
 	restarted.recordQuotaRateLimit(entry, time.Hour, now)
-	check(restarted, true)
+	check(restarted, false)
+	r := restarted.reserveRule("a", "claude")
+	expired := r.effective(now.Add(32 * time.Minute))
+	if expired.WeekHold != "pending" {
+		t.Fatal("backoff must not extend the last valid balance")
+	}
 	if !restarted.shouldSkipBackgroundQuotaRefreshLocked(entry, now) {
 		t.Fatal("must respect backoff")
 	}
@@ -246,16 +251,17 @@ func TestReserveActiveDeadlines(t *testing.T) {
 		headers  string
 		delay    time.Duration
 	}{
-		{"codex", 59, `null`, 3 * time.Minute},
-		{"codex", 69.99, `null`, 30 * time.Second},
-		{"codex", 70, `null`, 15 * time.Second},
-		{"codex", 74.99, `null`, 15 * time.Second},
-		{"codex", 10, `{"X-Codex-Primary-Used-Percent":["70"],"X-Codex-Primary-Window-Minutes":["300"]}`, 15 * time.Second},
-		{"codex", 60, `null`, 30 * time.Second},
-		{"codex", 10, `{"X-Codex-Primary-Used-Percent":["61"],"X-Codex-Primary-Window-Minutes":["300"]}`, 30 * time.Second},
+		{"codex", 59, `null`, 5 * time.Minute},
+		{"codex", 69.99, `null`, 3 * time.Minute},
+		{"codex", 70, `null`, time.Minute},
+		{"codex", 74.99, `null`, time.Minute},
+		{"codex", 10, `{"X-Codex-Primary-Used-Percent":["70"],"X-Codex-Primary-Window-Minutes":["300"]}`, time.Minute},
+		{"codex", 60, `null`, 3 * time.Minute},
+		{"codex", 10, `{"X-Codex-Primary-Used-Percent":["61"],"X-Codex-Primary-Window-Minutes":["300"]}`, 3 * time.Minute},
 		{"codex", 10, `{"X-Codex-Primary-Used-Percent":["12"],"X-Codex-Primary-Window-Minutes":["300"]}`, 17 * time.Minute},
 		{"claude", 59, `{}`, 10 * time.Minute},
 		{"claude", 60, `{}`, 5 * time.Minute},
+		{"claude", 70, `{}`, 5 * time.Minute},
 		{"claude", 10, `{"Anthropic-Ratelimit-Unified-5h-Utilization":["0.60"]}`, 5 * time.Minute},
 	} {
 		e := newEngine()
@@ -272,24 +278,27 @@ func TestReserveActiveDeadlines(t *testing.T) {
 		for i := 0; i < 3; i++ {
 			e.capture([]byte(`{"AuthID":"","AuthIndex":"idx","Provider":"` + tc.provider + `","ResponseHeaders":` + tc.headers + `}`))
 		}
-		if got := e.reserveFor("a", tc.provider).freshUntil.Sub(at); got != tc.delay {
+		if got := e.reserveFor("a", tc.provider).recheckAt.Sub(at); got != tc.delay {
 			t.Fatalf("%+v deadline %s", tc, got)
+		}
+		if got := e.reserveFor("a", tc.provider).freshUntil.Sub(at); got != providerQuotaInterval(tc.provider)+2*time.Minute {
+			t.Fatalf("%+v changed routing cutoff to %s", tc, got)
 		}
 	}
 }
 
-func TestReserveRecheckPausesWhileVerifying(t *testing.T) {
+func TestReserveRecheckKeepsRoutingUntilConfirmed(t *testing.T) {
 	e := newEngine()
 	e.dir = t.TempDir()
 	e.persistence.Enabled = false
 	now := time.Now().UTC()
-	e.lastRefresh = now.Add(-2 * time.Minute)
+	e.lastRefresh = now.Add(-3 * time.Minute)
 	q := AccountQuota{AuthID: "a", Provider: "codex", Five: &QuotaWindow{Used: 64}, FetchedAt: e.lastRefresh.Format(time.RFC3339Nano)}
 	e.quotas["a"] = q
 	e.setReserve("a", quotaReserve{Provider: "codex", Five: 25})
 	e.capture([]byte(`{"AuthID":"a","Provider":"codex"}`))
-	if got := e.reserveFor("a", "codex").FiveHold; got != "pending" {
-		t.Fatalf("deadline missed: %q", got)
+	if !e.reserveDueLocked("a", now) || e.reserveFor("a", "codex").held() {
+		t.Fatal("recheck must be due without pausing wakeups")
 	}
 	e.quotaBackoff["a"] = quotaBackoffState{Until: now.Add(time.Hour)}
 	e.checkReserveDeadlines(now, nil, nil)
@@ -326,7 +335,7 @@ func TestReserveRecheckPausesWhileVerifying(t *testing.T) {
 	e.checkReserveDeadlines(now, rpc, func(AuthEntry) bool { t.Error("duplicate read"); return false })
 	raw := e.reservePick([]byte(`{"Candidates":[{"ID":"a","Provider":"codex"}]}`))
 	close(release)
-	if string(raw) != `{"ok":true,"result":{"Handled":false,"ExcludeCandidates":["a"]}}` {
+	if string(raw) != `{"ok":true,"result":{"Handled":false}}` {
 		t.Fatal(string(raw))
 	}
 	if state := waitAccountRefresh(t, e, "a"); state.Error != "" {
@@ -334,6 +343,10 @@ func TestReserveRecheckPausesWhileVerifying(t *testing.T) {
 	}
 	if got := e.reserveFor("a", "codex").FiveHold; got != "unknown" {
 		t.Fatalf("expected confirmed hold at 18%%, got %q", got)
+	}
+	raw = e.reservePick([]byte(`{"Candidates":[{"ID":"a","Provider":"codex"}]}`))
+	if string(raw) != `{"ok":true,"result":{"Handled":false,"ExcludeCandidates":["a"]}}` {
+		t.Fatal(string(raw))
 	}
 }
 
@@ -346,8 +359,41 @@ func TestReserveClosestWindowWins(t *testing.T) {
 	e.setReserve("a", quotaReserve{Provider: "codex", Five: 25, Week: 30})
 	e.capture([]byte(`{"AuthID":"a","Provider":"codex"}`))
 	r := e.reserveRule("a", "codex")
-	before, due := r.effective(at.Add(15*time.Second-time.Nanosecond)), r.effective(at.Add(15*time.Second))
-	if before.held() || !due.held() {
+	deadline := at.Add(time.Minute)
+	due := r.effective(deadline)
+	if e.reserveDueLocked("a", deadline.Add(-time.Nanosecond)) || !e.reserveDueLocked("a", deadline) || due.held() {
 		t.Fatalf("weekly 5-point gap should win over five-hour 15-point gap: %+v", r)
+	}
+}
+
+func TestReserveBackgroundReadSpacing(t *testing.T) {
+	for _, provider := range []string{"codex", "claude"} {
+		e := newEngine()
+		e.dir = t.TempDir()
+		e.persistence.Enabled = false
+		entry := AuthEntry{ID: "a", Provider: provider}
+		at := time.Now().UTC().Add(-reserveMinInterval(provider))
+		e.quotas["a"] = AccountQuota{AuthID: "a", Provider: provider, FetchedAt: at.Format(time.RFC3339Nano), Five: &QuotaWindow{Used: 74}}
+		e.setReserve("a", quotaReserve{Provider: provider, Five: 25})
+		e.reserveUsageLocked("a", provider, time.Now(), nil)
+		check := func(now time.Time, due bool) {
+			t.Helper()
+			if e.reserveDueLocked("a", now) != due || e.shouldSkipBackgroundQuotaRefreshLocked(entry, now) == due {
+				t.Fatalf("%s: batch and targeted refresh should both be due=%v", provider, due)
+			}
+		}
+		interval := time.Minute
+		if provider == "claude" {
+			interval = 5 * time.Minute
+		}
+		check(at.Add(interval-time.Nanosecond), false)
+		check(at.Add(interval), true)
+		e.recordQuotaError(entry, "temporary failure")
+		e.reserveUsageLocked("a", provider, time.Now(), nil)
+		check(time.Now().Add(time.Minute), false)
+		check(time.Now().Add(reserveMinInterval(provider)), true)
+		if e.reserveFor("a", provider).held() {
+			t.Fatal("retry cooldown must not pause routing")
+		}
 	}
 }

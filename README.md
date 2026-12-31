@@ -370,6 +370,11 @@ Clear CPA routing cooldown automatically when reset cards are redeemed so reset 
 - Account cards now show when quota reserves pause routing and wakeups, with the reserve percentage and reset or verification status for each affected window.
 - Count and filter paused accounts. A pending check no longer masks a confirmed hold in the other window.
 
+### v0.1.57
+
+- Early reserve checks and transient read failures no longer interrupt routing or wakeups while the last valid balance remains fresh and above the reserve. Confirmed holds and stale or missing balances still pause both.
+- Active Codex accounts recheck after 3 minutes within 15 percentage points of the reserve, or 1 minute within 5 points. Claude keeps its 5-minute near-reserve interval. Background checks respect retry cooldowns and provider backoff.
+
 ## Optional CPA Plugin Store source
 
 Once this project is in your own GitHub account and a `v0.1.0` GitHub Release has completed,
